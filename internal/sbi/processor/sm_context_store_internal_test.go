@@ -1,0 +1,119 @@
+package processor
+
+import (
+	"context"
+	"errors"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+
+	"github.com/free5gc/openapi/models"
+	smf_context "github.com/free5gc/smf/internal/context"
+)
+
+const testSMContextMongoDatabase = "smf_context_integration"
+
+type failingSMContextStore struct {
+	smContextStore
+}
+
+func (failingSMContextStore) save(context.Context, smf_context.SMContextSnapshot) error {
+	return errors.New("MongoDB unavailable")
+}
+
+func TestSMContextUpdateReportsPersistenceFailure(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	e.p.smContextStore = failingSMContextStore{}
+	response := e.update(t, releasedTestSetupResponse(t))
+	require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "SYSTEM_FAILURE")
+}
+
+func TestMongoSMContextLifecycle(t *testing.T) {
+	uri := os.Getenv("SMF_TEST_MONGODB_URI")
+	if uri == "" {
+		t.Skip("set SMF_TEST_MONGODB_URI to run with MongoDB")
+	}
+
+	if refFile := os.Getenv("SMF_TEST_CONTEXT_REF_FILE"); refFile != "" {
+		// In the writer process, use the normal Update handler with a test UPF.
+		e := newReleasedTestEnv(t)
+		e.sm.PDUAddress = net.ParseIP("10.60.0.8")
+		e.sm.PFCPContext["192.0.2.62"].RemoteSEID = math.MaxUint64
+		closeWriter, err := e.p.ConnectSMContextStore(t.Context(), uri, testSMContextMongoDatabase)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, closeWriter()) }()
+
+		e.sm.SetState(smf_context.ActivePending)
+		require.NoError(t, os.WriteFile(refFile, []byte(e.sm.Ref), 0600))
+		require.NoError(t, e.p.saveSMContext(e.sm))
+		resp := e.update(t, releasedTestSetupResponse(t))
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		return
+	}
+
+	reader := &Processor{}
+	closeReader, err := reader.ConnectSMContextStore(t.Context(), uri, testSMContextMongoDatabase)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, closeReader()) }()
+
+	refFile := filepath.Join(t.TempDir(), "ref")
+	defer func() {
+		if ref, err := os.ReadFile(refFile); err == nil {
+			require.NoError(t, reader.smContextStore.delete(context.Background(), string(ref)))
+		}
+	}()
+	writer := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestMongoSMContextLifecycle$")
+	writer.Env = append(os.Environ(), "SMF_TEST_CONTEXT_REF_FILE="+refFile)
+	output, err := writer.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	ref, err := os.ReadFile(refFile)
+	require.NoError(t, err)
+	require.Nil(t, smf_context.GetSMContextByRef(string(ref)), "writer context leaked into reader memory")
+	snapshot, err := reader.LoadSMContextSnapshot(t.Context(), strings.TrimPrefix(string(ref), "urn:uuid:"))
+	require.NoError(t, err)
+	require.Equal(t, string(ref), snapshot.Ref)
+	require.Equal(t, "10.60.0.8", snapshot.UEIP.String())
+	require.Equal(t, smf_context.Active, snapshot.State)
+	require.Equal(t, uint32(0x42), snapshot.ANTEID)
+	require.Equal(t, uint64(math.MaxUint64), snapshot.PFCPSessions["192.0.2.62"].RemoteSEID)
+
+	released := newReleasedTestEnv(t)
+	closeRelease, err := released.p.ConnectSMContextStore(t.Context(), uri, testSMContextMongoDatabase)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, closeRelease()) }()
+	require.NoError(t, released.p.saveSMContext(released.sm))
+	defer func() {
+		require.NoError(t, reader.smContextStore.delete(context.Background(), released.sm.Ref))
+	}()
+	released.release()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+	released.p.HandlePDUSessionSMContextRelease(c, models.ReleaseSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextReleaseData{},
+	}, released.sm.Ref)
+	c.Writer.WriteHeaderNow()
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	require.True(t, releasedTestRemoved(released.sm.Ref))
+	_, err = reader.LoadSMContextSnapshot(t.Context(), released.sm.Ref)
+	require.ErrorIs(t, err, ErrSMContextNotFound)
+
+	disconnectedReader := &Processor{}
+	unavailable, err := disconnectedReader.ConnectSMContextStore(t.Context(), uri, testSMContextMongoDatabase)
+	require.NoError(t, err)
+	require.NoError(t, unavailable())
+	_, err = disconnectedReader.LoadSMContextSnapshot(t.Context(), string(ref))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrSMContextNotFound)
+}

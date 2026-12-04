@@ -332,6 +332,19 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
+	if err := p.saveSMContext(smContext); err != nil {
+		smContext.Log.Errorf("Save new SM context: %v", err)
+		p.RemoveSMContextFromAllNF(smContext, false)
+		details := &models.Smf_PDUSess_ExtProblemDetails{
+			Status: http.StatusServiceUnavailable, Cause: "SYSTEM_FAILURE",
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, details.Cause)
+		c.JSON(http.StatusServiceUnavailable, models.PostSmContextsResponse403{
+			JsonData: &models.Smf_PDUSess_SmContextCreateError{Error: details},
+		})
+		return
+	}
+
 	// generate goroutine to handle PFCP and
 	// reply PDUSessionSMContextCreate rsp immediately
 	needUnlock = false
@@ -341,6 +354,13 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
 		handler := func(smContext *smf_context.SMContext, success bool) {
+			if success {
+				if err := p.saveSMContext(smContext); err != nil {
+					smContext.Log.Errorf("Save established N4 session: %v", err)
+					p.releaseFailedEstablishment(smContext, true)
+					success = false
+				}
+			}
 			p.EstHandler(isDone, smContext, success)
 		}
 
@@ -1253,6 +1273,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				splitRules)
 		}
 
+		var renderSuccess bool
 		switch pfcpResponseStatus {
 		case smf_context.SessionUpdateSuccess:
 			smContext.Log.Traceln("In case SessionUpdateSuccess")
@@ -1292,7 +1313,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				response.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_HANDOVER_CMD
 				response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "HANDOVER_CMD"}
 			}
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			renderSuccess = true
 		case smf_context.SessionUpdateFailed:
 			smContext.Log.Traceln("In case SessionUpdateFailed")
 			if restoreSplitState != nil {
@@ -1327,7 +1348,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 			smContext.Log.Traceln("In case SessionReleaseSuccess")
 			smContext.SetState(smf_context.InActivePending)
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			renderSuccess = true
 
 		case smf_context.SessionReleaseFailed:
 			// Update SmContext Request(N1 PDU Session Release Request)
@@ -1355,15 +1376,18 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			c.JSON(int(problemDetail.Status), errResponse)
 		}
 		smContext.PostRemoveDataPath()
+		if renderSuccess {
+			p.renderStoredSMContextUpdate(c, smContext, response)
+		}
 	case smf_context.ModificationPending:
 		smContext.Log.Traceln("In case ModificationPending")
 		smContext.SetState(smf_context.Active)
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	case smf_context.InActive, smf_context.InActivePending:
 		smContext.Log.Traceln("In case InActive, InActivePending")
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	default:
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	}
 
 	if smContext.PDUSessionRelease_DUE_TO_DUP_PDU_ID {
@@ -1470,6 +1494,9 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 		p.queueSMContextRelease(smContext, false)
 		smContext.Log.Traceln("In case SessionReleaseSuccess")
 		smContext.SetState(smf_context.InActivePending)
+		if !p.removeReleasedSMContextSnapshot(c, smContext) {
+			return
+		}
 		c.Status(http.StatusNoContent)
 		return
 

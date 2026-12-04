@@ -20,6 +20,7 @@ type ProcessorSmf interface {
 
 type Processor struct {
 	ProcessorSmf
+	smContextStore smContextStore
 
 	// Pending work is in memory in this stage; each entry is guarded by SMLock.
 	chargingWork     sync.Map // map[SMContext.Ref]*chargingWork

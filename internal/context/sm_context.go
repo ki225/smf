@@ -104,6 +104,9 @@ type SMContext struct {
 	*models.Smf_PDUSess_SmContextCreateData
 
 	Ref string
+	// PersistenceAttempted is guarded by SMLock. A timed-out write may still
+	// have reached MongoDB, so release must remove that record as well.
+	PersistenceAttempted bool
 
 	LocalSEID  uint64
 	RemoteSEID uint64

@@ -1,0 +1,181 @@
+package processor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+
+	"github.com/free5gc/openapi"
+	"github.com/free5gc/openapi/models"
+	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/util/metrics/sbi"
+)
+
+const (
+	smContextCollection    = "smfSessionContexts"
+	smContextSchemaVersion = 1
+	smContextStoreTimeout  = 3 * time.Second
+)
+
+var (
+	ErrSMContextNotFound      = errors.New("persisted SM context not found")
+	ErrSMContextStoreDisabled = errors.New("SM context persistence is disabled")
+)
+
+type smContextStore interface {
+	save(context.Context, smf_context.SMContextSnapshot) error
+	load(context.Context, string) (*smf_context.SMContextSnapshot, error)
+	delete(context.Context, string) error
+}
+
+type mongoSMContextStore struct {
+	collection *mongo.Collection
+}
+
+type smContextDocument struct {
+	Ref     string `bson:"_id"`
+	Version int    `bson:"version"`
+	// JSON preserves the full unsigned PFCP SEID range without BSON int64 conversion.
+	Payload []byte `bson:"payload"`
+}
+
+// ConnectSMContextStore is called before the SMF starts serving requests.
+func (p *Processor) ConnectSMContextStore(ctx context.Context, uri, database string) (func() error, error) {
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetTimeout(smContextStoreTimeout))
+	if err != nil {
+		return nil, errors.New("invalid SM context MongoDB connection settings")
+	}
+	closeClient := func() error {
+		closeCtx, cancel := context.WithTimeout(context.Background(), smContextStoreTimeout)
+		defer cancel()
+		return client.Disconnect(closeCtx)
+	}
+	if err := client.Ping(ctx, readpref.Primary()); err != nil {
+		_ = closeClient()
+		return nil, fmt.Errorf("connect to SM context MongoDB primary: %w", err)
+	}
+	collection := client.Database(database).Collection(
+		smContextCollection,
+		options.Collection().
+			SetReadPreference(readpref.Primary()).
+			SetReadConcern(readconcern.Majority()).
+			SetWriteConcern(writeconcern.Majority()),
+	)
+	p.smContextStore = &mongoSMContextStore{collection: collection}
+	return closeClient, nil
+}
+
+func (s *mongoSMContextStore) save(ctx context.Context, snapshot smf_context.SMContextSnapshot) error {
+	payload, err := json.Marshal(snapshot)
+	if err != nil {
+		return fmt.Errorf("encode SM context: %w", err)
+	}
+	id := strings.TrimPrefix(snapshot.Ref, "urn:uuid:")
+	doc := smContextDocument{Ref: id, Version: smContextSchemaVersion, Payload: payload}
+	_, err = s.collection.ReplaceOne(ctx, bson.M{"_id": id}, doc, options.Replace().SetUpsert(true))
+	return err
+}
+
+func (s *mongoSMContextStore) load(ctx context.Context, ref string) (*smf_context.SMContextSnapshot, error) {
+	id := strings.TrimPrefix(ref, "urn:uuid:")
+	var doc smContextDocument
+	err := s.collection.FindOne(ctx, bson.M{"_id": id}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrSMContextNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if doc.Version != smContextSchemaVersion {
+		return nil, fmt.Errorf("unsupported SM context version %d", doc.Version)
+	}
+	var snapshot smf_context.SMContextSnapshot
+	if err := json.Unmarshal(doc.Payload, &snapshot); err != nil {
+		return nil, fmt.Errorf("decode SM context: %w", err)
+	}
+	if strings.TrimPrefix(snapshot.Ref, "urn:uuid:") != id {
+		return nil, errors.New("persisted SM context reference does not match its record")
+	}
+	return &snapshot, nil
+}
+
+func (s *mongoSMContextStore) delete(ctx context.Context, ref string) error {
+	_, err := s.collection.DeleteOne(ctx, bson.M{"_id": strings.TrimPrefix(ref, "urn:uuid:")})
+	return err
+}
+
+// LoadSMContextSnapshot reads shared state without acquiring session ownership.
+func (p *Processor) LoadSMContextSnapshot(ctx context.Context, ref string) (*smf_context.SMContextSnapshot, error) {
+	if p.smContextStore == nil {
+		return nil, ErrSMContextStoreDisabled
+	}
+	return p.smContextStore.load(ctx, ref)
+}
+
+func (p *Processor) saveSMContext(sm *smf_context.SMContext) error {
+	if p.smContextStore == nil {
+		return nil
+	}
+	if sm.PFCPReleaseDone || smf_context.GetSMContextByRef(sm.Ref) != sm {
+		return nil
+	}
+	sm.PersistenceAttempted = true
+	return p.smContextStore.save(context.Background(), sm.Snapshot())
+}
+
+func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
+	if p.smContextStore == nil || !sm.PersistenceAttempted {
+		return nil
+	}
+	if err := p.smContextStore.delete(context.Background(), sm.Ref); err != nil {
+		return err
+	}
+	sm.PersistenceAttempted = false
+	return nil
+}
+
+func (p *Processor) renderStoredSMContextUpdate(
+	c *gin.Context, sm *smf_context.SMContext, response models.UpdateSmContextResponse200,
+) {
+	if sm.PFCPReleaseDone {
+		if !p.removeReleasedSMContextSnapshot(c, sm) {
+			return
+		}
+	} else if err := p.saveSMContext(sm); err != nil {
+		sm.Log.Errorf("Save updated SM context: %v", err)
+		writeSMContextStoreError(c)
+		return
+	}
+	c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+}
+
+func (p *Processor) removeReleasedSMContextSnapshot(c *gin.Context, sm *smf_context.SMContext) bool {
+	if err := p.deleteSMContextSnapshot(sm); err != nil {
+		sm.Log.Errorf("Delete released SM context: %v", err)
+		writeSMContextStoreError(c)
+		return false
+	}
+	return true
+}
+
+func writeSMContextStoreError(c *gin.Context) {
+	details := &models.Smf_PDUSess_ExtProblemDetails{
+		Status: http.StatusServiceUnavailable, Cause: "SYSTEM_FAILURE",
+	}
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, details.Cause)
+	c.JSON(http.StatusServiceUnavailable, models.UpdateSmContextResponse400{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateError{Error: details},
+	})
+}
