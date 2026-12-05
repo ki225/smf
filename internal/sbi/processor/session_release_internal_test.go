@@ -173,9 +173,9 @@ func TestChargingReleaseRecoveryResumesAuthorizedCleanup(t *testing.T) {
 			case "local release":
 				prepareReleaseResponseTest(t, p, sm)
 				// Same callback URI avoids the separate old-registrant notification.
-				p.HandlePDUSessionSMContextLocalRelease(sm, &models.Smf_PDUSess_SmContextCreateData{
+				require.NoError(t, p.HandlePDUSessionSMContextLocalRelease(sm, &models.Smf_PDUSess_SmContextCreateData{
 					SmContextStatusUri: sm.SmStatusNotifyUri,
-				})
+				}))
 			case chargingCommonCleanup:
 				sm.SMLock.Lock()
 				p.RemoveSMContextFromAllNF(sm, true)
