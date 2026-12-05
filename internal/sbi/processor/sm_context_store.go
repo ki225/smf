@@ -126,6 +126,10 @@ func (p *Processor) LoadSMContextSnapshot(ctx context.Context, ref string) (*smf
 }
 
 func (p *Processor) saveSMContext(sm *smf_context.SMContext) error {
+	return p.saveSMContextWithContext(context.Background(), sm)
+}
+
+func (p *Processor) saveSMContextWithContext(ctx context.Context, sm *smf_context.SMContext) error {
 	if p.smContextStore == nil {
 		return nil
 	}
@@ -133,7 +137,35 @@ func (p *Processor) saveSMContext(sm *smf_context.SMContext) error {
 		return nil
 	}
 	sm.PersistenceAttempted = true
-	return p.smContextStore.save(context.Background(), sm.Snapshot())
+	if err := p.smContextStore.save(ctx, sm.Snapshot()); err != nil {
+		return err
+	}
+	p.snapshotRetries.Delete(sm)
+	return nil
+}
+
+// retrySMContextSnapshot runs under SMLock and saves the current state.
+func (p *Processor) retrySMContextSnapshot(ctx context.Context, sm *smf_context.SMContext, now time.Time) {
+	due, pending := p.snapshotRetries.Load(sm)
+	if !pending {
+		return
+	}
+	switch sm.State() {
+	case smf_context.InActive, smf_context.InActivePending:
+		p.snapshotRetries.Delete(sm)
+		return
+	}
+	if sm.PFCPReleaseDone || smf_context.GetSMContextByRef(sm.Ref) != sm {
+		p.snapshotRetries.Delete(sm)
+		return
+	}
+	if now.Before(due.(time.Time)) || ctx.Err() != nil {
+		return
+	}
+	if err := p.saveSMContextWithContext(ctx, sm); err != nil {
+		sm.Log.Warnf("Retry persisting SM context: %v", err)
+		p.snapshotRetries.Store(sm, time.Now().Add(smContextStoreTimeout))
+	}
 }
 
 func (p *Processor) persistNewSMContext(c *gin.Context, sm *smf_context.SMContext) bool {
@@ -146,6 +178,7 @@ func (p *Processor) persistNewSMContext(c *gin.Context, sm *smf_context.SMContex
 }
 
 func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
+	p.snapshotRetries.Delete(sm)
 	if p.smContextStore == nil || !sm.PersistenceAttempted {
 		return nil
 	}
@@ -174,12 +207,14 @@ func (p *Processor) renderStoredSMContextUpdate(
 	}
 	if err != nil {
 		sm.Log.Errorf("Persist updated SM context: %v", err)
-		problem := smContextStoreProblem(c)
 		if response.JsonData.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_CFM {
-			renderModifyIndicationError(c, sm, problem)
+			// The UPF accepted the change. Confirm it to the RAN and retry storage
+			// independently so both ends use the same forwarding state.
+			p.snapshotRetries.Store(sm, time.Now().Add(smContextStoreTimeout))
+			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 			return
 		}
-		body := models.Smf_PDUSess_SmContextUpdateError{Error: problem}
+		body := models.Smf_PDUSess_SmContextUpdateError{Error: smContextStoreProblem(c)}
 		if response.JsonData.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
 			// AMF will not receive the N2 setup request carried by the success response.
 			sm.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED

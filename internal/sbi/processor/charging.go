@@ -672,8 +672,7 @@ func (p *Processor) RunChargingRetries(ctx context.Context) {
 	}
 }
 
-// chargingRetryWorkers bounds how many sessions run CHF/PCF/UDM I/O at once,
-// so one unreachable NF cannot serialize every other session behind it.
+// chargingRetryWorkers bounds how many sessions run retry I/O at once.
 const chargingRetryWorkers = 16
 
 func (p *Processor) retrySlots() chan struct{} {
@@ -715,6 +714,10 @@ func (p *Processor) dispatchChargingRetries(ctx context.Context, now time.Time, 
 	})
 	p.chargingReleases.Range(func(_, value any) bool {
 		collect(value.(*chargingReleaseContinuation).sm)
+		return true
+	})
+	p.snapshotRetries.Range(func(key, _ any) bool {
+		collect(key.(*smf_context.SMContext))
 		return true
 	})
 
@@ -766,6 +769,7 @@ func (p *Processor) retryChargingSession(ctx context.Context, sm *smf_context.SM
 	defer sm.SMLock.Unlock()
 	p.retryChargingWork(ctx, sm, now)
 	p.retryChargingRelease(ctx, sm, now)
+	p.retrySMContextSnapshot(ctx, sm, now)
 }
 
 // retryChargingWork requires SMLock.

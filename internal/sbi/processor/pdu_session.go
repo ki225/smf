@@ -1406,27 +1406,21 @@ func (p *Processor) rejectPDUSessionResourceModifyIndication(
 ) {
 	smContext.Log.Warnf("Reject PDU Session Resource Modify Indication: %v", reason)
 	smContext.SetState(smf_context.Active)
-	renderModifyIndicationError(c, smContext, &smf_errors.N2SmError)
-}
-
-func renderModifyIndicationError(
-	c *gin.Context, smContext *smf_context.SMContext, problem *models.Smf_PDUSess_ExtProblemDetails,
-) {
 	errResponse := models.UpdateSmContextResponse403{
-		JsonData: &models.Smf_PDUSess_SmContextUpdateError{Error: problem},
+		JsonData: &models.Smf_PDUSess_SmContextUpdateError{Error: &smf_errors.N2SmError},
 	}
-	c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errResponse.JsonData.Error.Cause)
 	buf, err := smf_context.BuildPDUSessionResourceModifyIndicationUnsuccessfulTransfer(
 		&ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified})
 	if err != nil {
 		smContext.Log.Errorf("Build PDUSessionResourceModifyIndicationUnsuccessfulTransfer failed: %+v", err)
-		c.JSON(int(problem.Status), errResponse.JsonData)
+		c.JSON(http.StatusForbidden, errResponse.JsonData)
 		return
 	}
 	errResponse.BinaryDataN2SmInformation = related("PDU_RES_MOD_IND_FAIL", buf)
 	errResponse.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "PDU_RES_MOD_IND_FAIL"}
 	errResponse.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND_FAIL
-	c.Render(int(problem.Status), openapi.MultipartRelatedRender{Data: errResponse})
+	c.Render(http.StatusForbidden, openapi.MultipartRelatedRender{Data: errResponse})
 }
 
 func (p *Processor) HandlePDUSessionSMContextRelease(

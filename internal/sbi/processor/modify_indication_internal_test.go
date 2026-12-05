@@ -3,10 +3,12 @@ package processor
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -399,30 +401,69 @@ func TestModifyIndicationSplitIsConfirmed(t *testing.T) {
 	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
 }
 
-func TestModifyIndicationWriteFailureReturnsUnsuccessfulTransfer(t *testing.T) {
+type mobilitySnapshotStore struct {
+	recordingSMContextStore
+	failWrite bool
+	writes    int
+}
+
+func (s *mobilitySnapshotStore) save(ctx context.Context, snapshot smf_context.SMContextSnapshot) error {
+	s.writes++
+	if s.failWrite {
+		return errors.New("MongoDB unavailable")
+	}
+	return s.recordingSMContextStore.save(ctx, snapshot)
+}
+
+func TestModifyIndicationWriteFailureConfirmsSplitAndRetriesSnapshot(t *testing.T) {
 	e := newModIndSplitTestEnv(t)
-	e.p.smContextStore = failingSMContextStore{}
+	store := &mobilitySnapshotStore{failWrite: true}
+	e.p.smContextStore = store
 
-	rec := e.sendModifyIndication(t, modIndSplitTransfer())
+	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+	require.Equal(t, 1, store.writes)
+	due, pending := e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending)
+	e.p.retryPendingCharging(t.Context(), due.(time.Time))
+	require.Equal(t, 2, store.writes)
+	due, pending = e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending, "temporary failure must leave the retry pending")
 
-	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-	contentType := rec.Header().Get("Content-Type")
-	require.Contains(t, contentType, "multipart/related")
-	var rsp models.UpdateSmContextResponse403
-	require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), contentType))
-	require.NotNil(t, rsp.JsonData)
-	require.NotNil(t, rsp.JsonData.Error)
-	require.Equal(t, int32(http.StatusInternalServerError), rsp.JsonData.Error.Status)
-	require.Equal(t, "SYSTEM_FAILURE", rsp.JsonData.Error.Cause)
-	require.Equal(t, models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND_FAIL, rsp.JsonData.N2SmInfoType)
-	require.NotNil(t, rsp.JsonData.N2SmInfo)
-	require.NotNil(t, rsp.BinaryDataN2SmInformation)
-	require.Equal(t, rsp.JsonData.N2SmInfo.ContentId, rsp.BinaryDataN2SmInformation.ContentID)
-	var unsuccessful ngapie.PDUSessionResourceModifyIndicationUnsuccessfulTransfer
-	require.NoError(t, ngapie.UnmarshalBinary(rsp.BinaryDataN2SmInformation.Content, &unsuccessful))
-	require.NotNil(t, unsuccessful.Cause)
-	require.Len(t, e.pfcp.requests, 1, "the UPF accepted the modification before the write failed")
-	require.Equal(t, smf_context.Active, e.sm.State())
+	store.failWrite = false
+	e.sm.Tunnel.ANInformation.TEID++
+	e.p.retryPendingCharging(t.Context(), due.(time.Time))
+	require.Equal(t, 3, store.writes)
+	require.True(t, store.snapshot.NRDCIndicator)
+	require.Equal(t, "10.100.0.9", store.snapshot.SecondaryANIP.String())
+	require.Equal(t, uint32(0x77), store.snapshot.SecondaryANTEID)
+	require.Equal(t, e.sm.Tunnel.ANInformation.TEID, store.snapshot.ANTEID)
+	_, pending = e.p.snapshotRetries.Load(e.sm)
+	require.False(t, pending)
+	require.Empty(t, e.pfcp.requests, "snapshot retry must not change N4 state")
+}
+
+func TestModifyIndicationSnapshotRetryDoesNotRecreateReleasedContext(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	store := &mobilitySnapshotStore{failWrite: true}
+	e.p.smContextStore = store
+	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+	due, pending := e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending)
+
+	for _, session := range e.sm.PFCPContext {
+		session.ForgetRemoteSession()
+	}
+	e.sm.PFCPReleaseDone = true
+	release := releaseResponseRequest(t, e.p, e.sm, chargingAMFRelease)
+	require.Equal(t, http.StatusNoContent, release.Code)
+	require.True(t, store.deleted.Load())
+
+	store.failWrite = false
+	e.p.retryPendingCharging(t.Context(), due.(time.Time))
+	require.Equal(t, 1, store.writes, "release must cancel the pending write")
+	_, pending = e.p.snapshotRetries.Load(e.sm)
+	require.False(t, pending)
+	require.True(t, releasedTestRemoved(e.sm.Ref))
 }
 
 // A split the SMF accepted but the UPF refused is answered with the

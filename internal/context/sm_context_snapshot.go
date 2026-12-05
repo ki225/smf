@@ -26,8 +26,13 @@ type SMContextSnapshot struct {
 	SelectedUPF       string
 	ANIP              net.IP
 	ANTEID            uint32
+	NRDCIndicator     bool
+	SecondaryANIP     net.IP
+	SecondaryANTEID   uint32
 	LocalULTEID       uint32
 	LocalDLTEID       uint32
+	LocalSplitULTEID  uint32
+	LocalSplitDLTEID  uint32
 	PFCPSessions      map[string]PFCPSessionSnapshot
 }
 
@@ -55,6 +60,8 @@ func (sm *SMContext) Snapshot() SMContextSnapshot {
 		State: sm.State(), UpCnxState: sm.UpCnxState, SMStatusNotifyURI: sm.SmStatusNotifyUri,
 		SMPolicyID: sm.SMPolicyID, ChargingDataRef: sm.ChargingDataRef,
 		LocalULTEID: sm.LocalULTeid, LocalDLTEID: sm.LocalDLTeid,
+		NRDCIndicator:    sm.NrdcIndicator,
+		LocalSplitULTEID: sm.LocalULTeidForSplitPDUSession, LocalSplitDLTEID: sm.LocalDLTeidForSplitPDUSession,
 		PFCPSessions: make(map[string]PFCPSessionSnapshot, len(sm.PFCPContext)),
 	}
 	if sm.Smf_PDUSess_SmContextCreateData != nil {
@@ -65,6 +72,10 @@ func (sm *SMContext) Snapshot() SMContextSnapshot {
 	}
 	if sm.Tunnel != nil {
 		record.ANIP, record.ANTEID = sm.Tunnel.ANInformation.IPAddress, sm.Tunnel.ANInformation.TEID
+	}
+	if sm.DCTunnel != nil {
+		record.SecondaryANIP = sm.DCTunnel.ANInformation.IPAddress
+		record.SecondaryANTEID = sm.DCTunnel.ANInformation.TEID
 	}
 	for key, session := range sm.PFCPContext {
 		entry := PFCPSessionSnapshot{
