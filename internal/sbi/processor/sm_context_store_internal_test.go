@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"net"
@@ -11,10 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/wmnsk/go-pfcp/ie"
+	pfcpMessage "github.com/wmnsk/go-pfcp/message"
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
@@ -30,12 +34,96 @@ func (failingSMContextStore) save(context.Context, smf_context.SMContextSnapshot
 	return errors.New("MongoDB unavailable")
 }
 
+func (failingSMContextStore) delete(context.Context, string) error {
+	return errors.New("MongoDB unavailable")
+}
+
 func TestSMContextUpdateReportsPersistenceFailure(t *testing.T) {
 	e := newReleasedTestEnv(t)
 	e.p.smContextStore = failingSMContextStore{}
 	response := e.update(t, releasedTestSetupResponse(t))
-	require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
-	require.Contains(t, response.Body.String(), "SYSTEM_FAILURE")
+	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+	require.Contains(t, response.Header().Get("Content-Type"), "application/json")
+	var body models.Smf_PDUSess_SmContextUpdateError
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.NotNil(t, body.Error)
+	require.Equal(t, int32(http.StatusInternalServerError), body.Error.Status)
+	require.Equal(t, "SYSTEM_FAILURE", body.Error.Cause)
+}
+
+func TestSMContextReleaseReportsPersistenceFailure(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	e.release()
+	e.sm.PersistenceAttempted = true
+	e.p.smContextStore = failingSMContextStore{}
+	response := releaseResponseRequest(t, e.p, e.sm, chargingAMFRelease)
+	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+	require.Equal(t, "application/problem+json", response.Header().Get("Content-Type"))
+	var body models.ProblemDetails
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.Equal(t, int32(http.StatusInternalServerError), body.Status)
+	require.Equal(t, "SYSTEM_FAILURE", body.Cause)
+}
+
+type recordingSMContextStore struct {
+	smContextStore
+	snapshot smf_context.SMContextSnapshot
+	deleted  atomic.Bool
+}
+
+func (s *recordingSMContextStore) save(_ context.Context, snapshot smf_context.SMContextSnapshot) error {
+	s.snapshot = snapshot
+	return nil
+}
+
+func (s *recordingSMContextStore) delete(_ context.Context, _ string) error {
+	s.deleted.Store(true)
+	return nil
+}
+
+func TestUERequestedModificationPersistsUpdatedRules(t *testing.T) {
+	pfcp := &ueQosModPFCPClient{cause: ie.CauseRequestAccepted}
+	p, sm := newUEQosModTestSession(t, pfcp)
+	store := &recordingSMContextStore{}
+	p.smContextStore = store
+	require.NoError(t, p.saveSMContext(sm))
+	initialRules := len(store.snapshot.PFCPSessions[ueQosModTestUPF].Rules)
+
+	status, _, _ := updateSMContextWithUEModification(t, p, sm, httptest.NewRecorder())
+
+	require.Equal(t, http.StatusOK, status)
+	require.Len(t, pfcp.sent(), 1)
+	rules := store.snapshot.PFCPSessions[ueQosModTestUPF].Rules
+	require.Greater(t, len(rules), initialRules)
+	for _, pdr := range pfcp.sent()[0].CreatePDR {
+		id, err := pdr.PDRID()
+		require.NoError(t, err)
+		require.Contains(t, rules, id)
+	}
+}
+
+func TestLocalReleasePreservesSnapshotWhenPFCPDeletionFails(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	clear(e.sm.PFCPContext)
+	prepareReleaseResponseTest(t, e.p, e.sm)
+	var attempts int
+	e.p.SetActivePFCPClient(&fakeActivePFCPClient{deleteCtx: func(
+		_ context.Context, _ *pfcpMessage.SessionDeletionRequest, _ *net.UDPAddr, localSEID uint64,
+	) (*pfcpMessage.SessionDeletionResponse, error) {
+		attempts++
+		return pfcpMessage.NewSessionDeletionResponse(
+			0, 0, localSEID, 0, 0, ie.NewCause(ie.CauseRequestRejected)), nil
+	}})
+	store := &recordingSMContextStore{}
+	e.p.smContextStore = store
+	require.NoError(t, e.p.saveSMContext(e.sm))
+
+	e.p.HandlePDUSessionSMContextLocalRelease(e.sm, &models.Smf_PDUSess_SmContextCreateData{})
+
+	require.Positive(t, attempts)
+	require.True(t, releasedTestRemoved(e.sm.Ref))
+	require.False(t, store.deleted.Load())
+	require.Equal(t, uint64(200), store.snapshot.PFCPSessions["192.0.2.122"].RemoteSEID)
 }
 
 func TestMongoSMContextLifecycle(t *testing.T) {

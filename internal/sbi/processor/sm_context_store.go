@@ -139,6 +139,13 @@ func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
 	if p.smContextStore == nil || !sm.PersistenceAttempted {
 		return nil
 	}
+	for _, session := range sm.PFCPContext {
+		if session != nil && session.RemoteSEID != 0 {
+			// The UPF may still hold this session after a failed N4 deletion.
+			// Keep the last snapshot while the remaining session is known.
+			return nil
+		}
+	}
 	if err := p.smContextStore.delete(context.Background(), sm.Ref); err != nil {
 		return err
 	}
@@ -149,33 +156,26 @@ func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
 func (p *Processor) renderStoredSMContextUpdate(
 	c *gin.Context, sm *smf_context.SMContext, response models.UpdateSmContextResponse200,
 ) {
+	var err error
 	if sm.PFCPReleaseDone {
-		if !p.removeReleasedSMContextSnapshot(c, sm) {
-			return
-		}
-	} else if err := p.saveSMContext(sm); err != nil {
-		sm.Log.Errorf("Save updated SM context: %v", err)
-		writeSMContextStoreError(c)
+		err = p.deleteSMContextSnapshot(sm)
+	} else {
+		err = p.saveSMContext(sm)
+	}
+	if err != nil {
+		sm.Log.Errorf("Persist updated SM context: %v", err)
+		c.JSON(http.StatusInternalServerError, models.Smf_PDUSess_SmContextUpdateError{
+			Error: smContextStoreProblem(c),
+		})
 		return
 	}
 	c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 }
 
-func (p *Processor) removeReleasedSMContextSnapshot(c *gin.Context, sm *smf_context.SMContext) bool {
-	if err := p.deleteSMContextSnapshot(sm); err != nil {
-		sm.Log.Errorf("Delete released SM context: %v", err)
-		writeSMContextStoreError(c)
-		return false
+func smContextStoreProblem(c *gin.Context) *models.Smf_PDUSess_ExtProblemDetails {
+	problem := &models.Smf_PDUSess_ExtProblemDetails{
+		Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE",
 	}
-	return true
-}
-
-func writeSMContextStoreError(c *gin.Context) {
-	details := &models.Smf_PDUSess_ExtProblemDetails{
-		Status: http.StatusServiceUnavailable, Cause: "SYSTEM_FAILURE",
-	}
-	c.Set(sbi.IN_PB_DETAILS_CTX_STR, details.Cause)
-	c.JSON(http.StatusServiceUnavailable, models.UpdateSmContextResponse400{
-		JsonData: &models.Smf_PDUSess_SmContextUpdateError{Error: details},
-	})
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+	return problem
 }

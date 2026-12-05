@@ -335,12 +335,8 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	if err := p.saveSMContext(smContext); err != nil {
 		smContext.Log.Errorf("Save new SM context: %v", err)
 		p.RemoveSMContextFromAllNF(smContext, false)
-		details := &models.Smf_PDUSess_ExtProblemDetails{
-			Status: http.StatusServiceUnavailable, Cause: "SYSTEM_FAILURE",
-		}
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, details.Cause)
-		c.JSON(http.StatusServiceUnavailable, models.PostSmContextsResponse403{
-			JsonData: &models.Smf_PDUSess_SmContextCreateError{Error: details},
+		c.JSON(http.StatusInternalServerError, models.Smf_PDUSess_SmContextCreateError{
+			Error: smContextStoreProblem(c),
 		})
 		return
 	}
@@ -582,7 +578,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 
 			response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "PDUSessionModificationReject"}
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			p.renderStoredSMContextUpdate(c, smContext, response)
 			return
 		case *message.PDUSessModComplete:
 			smContext.StopT3591()
@@ -1494,7 +1490,13 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 		p.queueSMContextRelease(smContext, false)
 		smContext.Log.Traceln("In case SessionReleaseSuccess")
 		smContext.SetState(smf_context.InActivePending)
-		if !p.removeReleasedSMContextSnapshot(c, smContext) {
+		if err := p.deleteSMContextSnapshot(smContext); err != nil {
+			smContext.Log.Errorf("Delete released SM context: %v", err)
+			details := smContextStoreProblem(c)
+			c.Header("Content-Type", "application/problem+json")
+			c.JSON(http.StatusInternalServerError, models.ProblemDetails{
+				Status: details.Status, Cause: details.Cause,
+			})
 			return
 		}
 		c.Status(http.StatusNoContent)
