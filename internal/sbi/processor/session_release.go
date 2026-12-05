@@ -121,11 +121,18 @@ func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	defer p.chargingReleases.CompareAndDelete(smContext.Ref, work)
 	// Notify once for the current context.
 	if smf_context.GetSMContextByRef(smContext.Ref) != smContext {
+		p.chargingReleases.CompareAndDelete(smContext.Ref, work)
 		return
 	}
+	if err := p.deleteSMContextSnapshot(smContext); err != nil {
+		work.removalScheduled = false
+		work.retryAt = time.Now().Add(smContextStoreTimeout)
+		smContext.Log.Warnf("Retry deleting persisted SM context: %v", err)
+		return
+	}
+	defer p.chargingReleases.CompareAndDelete(smContext.Ref, work)
 	if work.sendNotification && len(smContext.SmStatusNotifyUri) != 0 {
 		p.SendReleaseNotification(smContext)
 	}

@@ -332,6 +332,10 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
+	if !p.persistNewSMContext(c, smContext) {
+		return
+	}
+
 	// generate goroutine to handle PFCP and
 	// reply PDUSessionSMContextCreate rsp immediately
 	needUnlock = false
@@ -341,6 +345,13 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
 		handler := func(smContext *smf_context.SMContext, success bool) {
+			if success {
+				if err := p.saveSMContext(smContext); err != nil {
+					smContext.Log.Errorf("Save established N4 session: %v", err)
+					p.releaseFailedEstablishment(smContext, true)
+					success = false
+				}
+			}
 			p.EstHandler(isDone, smContext, success)
 		}
 
@@ -562,7 +573,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 
 			response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "PDUSessionModificationReject"}
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			p.renderStoredSMContextUpdate(c, smContext, response)
 			return
 		case *message.PDUSessModComplete:
 			smContext.StopT3591()
@@ -1253,6 +1264,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				splitRules)
 		}
 
+		var renderSuccess bool
 		switch pfcpResponseStatus {
 		case smf_context.SessionUpdateSuccess:
 			smContext.Log.Traceln("In case SessionUpdateSuccess")
@@ -1292,7 +1304,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				response.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_HANDOVER_CMD
 				response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "HANDOVER_CMD"}
 			}
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			renderSuccess = true
 		case smf_context.SessionUpdateFailed:
 			smContext.Log.Traceln("In case SessionUpdateFailed")
 			if restoreSplitState != nil {
@@ -1327,7 +1339,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 			smContext.Log.Traceln("In case SessionReleaseSuccess")
 			smContext.SetState(smf_context.InActivePending)
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			renderSuccess = true
 
 		case smf_context.SessionReleaseFailed:
 			// Update SmContext Request(N1 PDU Session Release Request)
@@ -1355,15 +1367,18 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			c.JSON(int(problemDetail.Status), errResponse)
 		}
 		smContext.PostRemoveDataPath()
+		if renderSuccess {
+			p.renderStoredSMContextUpdate(c, smContext, response)
+		}
 	case smf_context.ModificationPending:
 		smContext.Log.Traceln("In case ModificationPending")
 		smContext.SetState(smf_context.Active)
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	case smf_context.InActive, smf_context.InActivePending:
 		smContext.Log.Traceln("In case InActive, InActivePending")
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	default:
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	}
 
 	if smContext.PDUSessionRelease_DUE_TO_DUP_PDU_ID {
@@ -1392,16 +1407,14 @@ func (p *Processor) rejectPDUSessionResourceModifyIndication(
 	smContext.Log.Warnf("Reject PDU Session Resource Modify Indication: %v", reason)
 	smContext.SetState(smf_context.Active)
 	errResponse := models.UpdateSmContextResponse403{
-		JsonData: &models.Smf_PDUSess_SmContextUpdateError{
-			Error: &smf_errors.N2SmError,
-		},
+		JsonData: &models.Smf_PDUSess_SmContextUpdateError{Error: &smf_errors.N2SmError},
 	}
 	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errResponse.JsonData.Error.Cause)
 	buf, err := smf_context.BuildPDUSessionResourceModifyIndicationUnsuccessfulTransfer(
 		&ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified})
 	if err != nil {
 		smContext.Log.Errorf("Build PDUSessionResourceModifyIndicationUnsuccessfulTransfer failed: %+v", err)
-		c.JSON(http.StatusForbidden, errResponse)
+		c.JSON(http.StatusForbidden, errResponse.JsonData)
 		return
 	}
 	errResponse.BinaryDataN2SmInformation = related("PDU_RES_MOD_IND_FAIL", buf)
@@ -1470,6 +1483,15 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 		p.queueSMContextRelease(smContext, false)
 		smContext.Log.Traceln("In case SessionReleaseSuccess")
 		smContext.SetState(smf_context.InActivePending)
+		if err := p.deleteSMContextSnapshot(smContext); err != nil {
+			smContext.Log.Errorf("Delete released SM context: %v", err)
+			details := smContextStoreProblem(c)
+			c.Header("Content-Type", "application/problem+json")
+			c.JSON(http.StatusInternalServerError, models.ProblemDetails{
+				Status: details.Status, Cause: details.Cause,
+			})
+			return
+		}
 		c.Status(http.StatusNoContent)
 		return
 
@@ -1634,10 +1656,7 @@ func (p *Processor) makeEstRejectRes(
 	sbiError *models.Smf_PDUSess_ExtProblemDetails,
 ) {
 	postSmContextsError := models.PostSmContextsResponse403{
-		JsonData: &models.Smf_PDUSess_SmContextCreateError{
-			Error:   sbiError,
-			N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
-		},
+		JsonData: &models.Smf_PDUSess_SmContextCreateError{Error: sbiError},
 	}
 	reject := &message.PDUSessEstRej{
 		PDUSessId: pduSessionID,
@@ -1647,7 +1666,9 @@ func (p *Processor) makeEstRejectRes(
 	if buf, err := reject.MarshalBinary(); err != nil {
 		logger.PduSessLog.Errorf("Build GSM PDUSessionEstablishmentReject failed: %+v", err)
 	} else {
-		postSmContextsError.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+		const n1ContentID = "n1SmMsg"
+		postSmContextsError.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: n1ContentID}
+		postSmContextsError.BinaryDataN1SmMessage = related(n1ContentID, buf)
 	}
 	p.nasErrorResponse(c, int(sbiError.Status), postSmContextsError)
 }
@@ -1771,6 +1792,7 @@ func (p *Processor) nasErrorResponse(
 	status int,
 	errBody models.PostSmContextsResponse403,
 ) {
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errBody.JsonData.Error.Cause)
 	switch status {
 	case http.StatusForbidden,
 		http.StatusNotFound,
@@ -1791,6 +1813,5 @@ func (p *Processor) nasErrorResponse(
 			return
 		}
 	}
-	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errBody.JsonData.Error.Cause)
-	c.JSON(status, errBody)
+	c.JSON(status, errBody.JsonData)
 }

@@ -3,10 +3,12 @@ package processor
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -397,6 +399,71 @@ func (e *modIndTestEnv) requireSplitConfirmed(t *testing.T, rec *httptest.Respon
 func TestModifyIndicationSplitIsConfirmed(t *testing.T) {
 	e := newModIndSplitTestEnv(t)
 	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+}
+
+type mobilitySnapshotStore struct {
+	recordingSMContextStore
+	failWrite bool
+	writes    int
+}
+
+func (s *mobilitySnapshotStore) save(ctx context.Context, snapshot smf_context.SMContextSnapshot) error {
+	s.writes++
+	if s.failWrite {
+		return errors.New("MongoDB unavailable")
+	}
+	return s.recordingSMContextStore.save(ctx, snapshot)
+}
+
+func TestModifyIndicationWriteFailureConfirmsSplitAndRetriesSnapshot(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	store := &mobilitySnapshotStore{failWrite: true}
+	e.p.smContextStore = store
+
+	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+	require.Equal(t, 1, store.writes)
+	due, pending := e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending)
+	e.p.retryPendingCharging(t.Context(), due.(time.Time))
+	require.Equal(t, 2, store.writes)
+	due, pending = e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending, "temporary failure must leave the retry pending")
+
+	store.failWrite = false
+	e.sm.Tunnel.ANInformation.TEID++
+	e.p.retryPendingCharging(t.Context(), due.(time.Time))
+	require.Equal(t, 3, store.writes)
+	require.True(t, store.snapshot.NRDCIndicator)
+	require.Equal(t, "10.100.0.9", store.snapshot.SecondaryANIP.String())
+	require.Equal(t, uint32(0x77), store.snapshot.SecondaryANTEID)
+	require.Equal(t, e.sm.Tunnel.ANInformation.TEID, store.snapshot.ANTEID)
+	_, pending = e.p.snapshotRetries.Load(e.sm)
+	require.False(t, pending)
+	require.Empty(t, e.pfcp.requests, "snapshot retry must not change N4 state")
+}
+
+func TestModifyIndicationSnapshotRetryDoesNotRecreateReleasedContext(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	store := &mobilitySnapshotStore{failWrite: true}
+	e.p.smContextStore = store
+	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+	due, pending := e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending)
+
+	for _, session := range e.sm.PFCPContext {
+		session.ForgetRemoteSession()
+	}
+	e.sm.PFCPReleaseDone = true
+	release := releaseResponseRequest(t, e.p, e.sm, chargingAMFRelease)
+	require.Equal(t, http.StatusNoContent, release.Code)
+	require.True(t, store.deleted.Load())
+
+	store.failWrite = false
+	e.p.retryPendingCharging(t.Context(), due.(time.Time))
+	require.Equal(t, 1, store.writes, "release must cancel the pending write")
+	_, pending = e.p.snapshotRetries.Load(e.sm)
+	require.False(t, pending)
+	require.True(t, releasedTestRemoved(e.sm.Ref))
 }
 
 // A split the SMF accepted but the UPF refused is answered with the

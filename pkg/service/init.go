@@ -46,8 +46,9 @@ type SmfApp struct {
 	processor     *processor.Processor
 	wg            sync.WaitGroup
 
-	pfcpStart     func(*SmfApp) error
-	pfcpTerminate func()
+	pfcpStart           func(*SmfApp) error
+	pfcpTerminate       func()
+	closeSMContextStore func() error
 }
 
 func GetApp() SmfAppInterface {
@@ -106,6 +107,16 @@ func NewApp(
 		}
 	}
 
+	if uri := os.Getenv("SMF_CONTEXT_MONGODB_URI"); uri != "" {
+		database := os.Getenv("SMF_CONTEXT_MONGODB_DATABASE")
+		if database == "" {
+			database = "free5gc"
+		}
+		smf.closeSMContextStore, err = smf.processor.ConnectSMContextStore(ctx, uri, database)
+		if err != nil {
+			return nil, err
+		}
+	}
 	smf.ctx, smf.cancel = context.WithCancel(ctx)
 
 	SMF = smf
@@ -195,6 +206,13 @@ func (a *SmfApp) SetReportCaller(reportCaller bool) {
 }
 
 func (a *SmfApp) Start() {
+	if a.closeSMContextStore != nil {
+		defer func() {
+			if err := a.closeSMContextStore(); err != nil {
+				logger.MainLog.Errorf("Close SM context store: %v", err)
+			}
+		}()
+	}
 	logger.InitLog.Infoln("Server started")
 
 	a.wg.Add(1)
