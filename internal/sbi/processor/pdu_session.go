@@ -434,11 +434,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	defer smContext.SMLock.Unlock()
 
 	if problem := p.reserveSBISessionOperation(c, smContext); problem != nil {
-		bodyError := models.Smf_PDUSess_SmContextUpdateError{Error: problem}
-		if body.JsonData != nil && body.JsonData.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
-			bodyError.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
-		}
-		c.JSON(int(problem.Status), bodyError)
+		renderSMContextUpdateReservationError(c, body.JsonData, problem)
 		return
 	}
 	defer p.endSessionOperation(smContext)
@@ -1410,6 +1406,54 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 func splitFTEIDChosenByUPF(dcTunnel *smf_context.UPTunnel) bool {
 	anNode := dcTunnel.ANNode()
 	return anNode != nil && anNode.UPF.AllocatesFTEID()
+}
+
+// renderSMContextUpdateReservationError builds the rejection from the incoming
+// procedure alone. This SMF has no reservation to alter the session or its N4 state.
+func renderSMContextUpdateReservationError(
+	c *gin.Context, request *models.Smf_PDUSess_SmContextUpdateData, problem *models.Smf_PDUSess_ExtProblemDetails,
+) {
+	body := &models.Smf_PDUSess_SmContextUpdateError{Error: problem}
+	if request == nil {
+		c.JSON(int(problem.Status), body)
+		return
+	}
+	if request.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
+		body.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+	}
+
+	cause := &ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified}
+	var infoType models.Smf_PDUSess_N2SmInfoType
+	var transfer []byte
+	var err error
+	switch {
+	case request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ:
+		infoType = models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ_FAIL
+		transfer, err = smf_context.BuildPathSwitchRequestUnsuccessfulTransfer(cause)
+	case request.HoState == models.Smf_PDUSess_HoState_PREPARING,
+		request.HoState == models.Smf_PDUSess_HoState_PREPARED,
+		request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
+		request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQ_ACK,
+		request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_RES_ALLOC_FAIL:
+		infoType = models.Smf_PDUSess_N2SmInfoType_HANDOVER_PREP_FAIL
+		transfer, err = ngapie.MarshalBinary(&ngapie.HandoverPreparationUnsuccessfulTransfer{
+			Cause: &ngapie.Cause{Choice: cause},
+		})
+	default:
+		c.JSON(int(problem.Status), body)
+		return
+	}
+	if err != nil {
+		logger.PduSessLog.Errorf("Encode %s for SM context reservation rejection: %v", infoType, err)
+		c.JSON(int(problem.Status), body)
+		return
+	}
+	body.N2SmInfoType = infoType
+	body.N2SmInfo = &models.RefToBinaryData{ContentId: string(infoType)}
+	c.Render(int(problem.Status), openapi.MultipartRelatedRender{Data: models.UpdateSmContextResponse400{
+		JsonData:                  body,
+		BinaryDataN2SmInformation: related(string(infoType), transfer),
+	}})
 }
 
 // rejectPDUSessionResourceModifyIndication answers a PDU Session Resource

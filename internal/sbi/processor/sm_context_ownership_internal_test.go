@@ -17,6 +17,8 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	ngapie "github.com/free5gc/ngap/ie"
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 )
@@ -149,6 +151,95 @@ func TestMongoUpdateReservationFailureUsesSMContextUpdateError(t *testing.T) {
 	require.Equal(t, models.Smf_PDUSess_UpCnxState_DEACTIVATED, result.UpCnxState)
 	require.Equal(t, models.Smf_PDUSess_UpCnxState_ACTIVATED, e.sm.UpCnxState)
 	require.Empty(t, e.pfcp.requests)
+}
+
+func TestMongoUpdateReservationFailureReturnsMobilityUnsuccessfulTransfer(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	connectOwnershipTestStore(t, e.p)
+	owner := &Processor{}
+	connectOwnershipTestStore(t, owner)
+	ref := e.sm.Ref
+	t.Cleanup(func() { deleteMongoTestSMContext(t, e.p, ref) })
+	require.NoError(t, e.p.createSMContextSnapshot(e.sm))
+	require.NoError(t, e.p.finishSessionOperation(e.sm))
+	_, err := owner.AcquireSMContextOwnership(t.Context(), ref, 1)
+	require.NoError(t, err)
+
+	unavailable := &Processor{}
+	closeStore, err := unavailable.ConnectSMContextStore(t.Context(), os.Getenv("SMF_TEST_MONGODB_URI"),
+		testSMContextMongoDatabase)
+	require.NoError(t, err)
+	require.NoError(t, closeStore())
+	e.sm.HoState = models.Smf_PDUSess_HoState_PREPARED
+
+	for _, failure := range []struct {
+		name   string
+		p      *Processor
+		status int
+		cause  string
+	}{
+		{"stale owner", e.p, http.StatusNotFound, CONTEXT_NOT_FOUND},
+		{"store unavailable", unavailable, http.StatusInternalServerError, "SYSTEM_FAILURE"},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			for _, mobility := range []struct {
+				name         string
+				input        models.Smf_PDUSess_SmContextUpdateData
+				expectedType models.Smf_PDUSess_N2SmInfoType
+			}{
+				{"Xn Path Switch", models.Smf_PDUSess_SmContextUpdateData{
+					N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ,
+				}, models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ_FAIL},
+				{"N2 Handover Preparing", models.Smf_PDUSess_SmContextUpdateData{
+					HoState:      models.Smf_PDUSess_HoState_PREPARING,
+					N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
+				}, models.Smf_PDUSess_N2SmInfoType_HANDOVER_PREP_FAIL},
+				{"N2 Handover Prepared", models.Smf_PDUSess_SmContextUpdateData{
+					HoState:      models.Smf_PDUSess_HoState_PREPARED,
+					N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQ_ACK,
+				}, models.Smf_PDUSess_N2SmInfoType_HANDOVER_PREP_FAIL},
+			} {
+				t.Run(mobility.name, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+					failure.p.HandlePDUSessionSMContextUpdate(c, models.UpdateSmContextRequestBody{
+						JsonData: &mobility.input,
+					}, ref)
+
+					require.Equal(t, failure.status, rec.Code, rec.Body.String())
+					contentType := rec.Header().Get("Content-Type")
+					require.Contains(t, contentType, "multipart/related")
+					var response models.UpdateSmContextResponse400
+					require.NoError(t, openapi.Deserialize(&response, rec.Body.Bytes(), contentType))
+					require.NotNil(t, response.JsonData)
+					require.NotNil(t, response.JsonData.Error)
+					require.EqualValues(t, failure.status, response.JsonData.Error.Status)
+					require.Equal(t, failure.cause, response.JsonData.Error.Cause)
+					require.Equal(t, mobility.expectedType, response.JsonData.N2SmInfoType)
+					require.NotNil(t, response.JsonData.N2SmInfo)
+					require.NotNil(t, response.BinaryDataN2SmInformation)
+					require.Equal(t, response.JsonData.N2SmInfo.ContentId, response.BinaryDataN2SmInformation.ContentID)
+
+					var cause *ngapie.Cause
+					if mobility.expectedType == models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ_FAIL {
+						var transfer ngapie.PathSwitchRequestUnsuccessfulTransfer
+						require.NoError(t, ngapie.UnmarshalBinary(response.BinaryDataN2SmInformation.Content, &transfer))
+						cause = transfer.Cause
+					} else {
+						var transfer ngapie.HandoverPreparationUnsuccessfulTransfer
+						require.NoError(t, ngapie.UnmarshalBinary(response.BinaryDataN2SmInformation.Content, &transfer))
+						cause = transfer.Cause
+					}
+					require.NotNil(t, cause)
+					require.Equal(t, &ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified}, cause.Choice)
+					require.Equal(t, models.Smf_PDUSess_HoState_PREPARED, e.sm.HoState)
+					require.Equal(t, smf_context.Active, e.sm.State())
+					require.Empty(t, e.pfcp.requests)
+				})
+			}
+		})
+	}
 }
 
 func TestMongoEventExposureReservesOwnershipThroughDownstreamCreate(t *testing.T) {
