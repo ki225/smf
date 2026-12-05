@@ -432,30 +432,6 @@ func (upf *UPF) ruleAllocationAvailableLocked() error {
 		upf.NodeID.ResolveNodeIdToIp().String())
 }
 
-// InvalidatePFCPSessions clears every remote SEID belonging to this UPF before
-// the lifecycle can establish a replacement association. It returns the number
-// of live PFCP sessions invalidated.
-func (upf *UPF) InvalidatePFCPSessions() int {
-	invalidated := 0
-	smContextPool.Range(func(_, value interface{}) bool {
-		smContext, ok := value.(*SMContext)
-		if !ok || smContext == nil {
-			return true
-		}
-		smContext.SMLock.Lock()
-		for _, pfcpSession := range smContext.PFCPContext {
-			if pfcpSession != nil && pfcpSession.RemoteSEID != 0 &&
-				pfcpSession.NodeID.EqualsTo(&upf.NodeID) {
-				pfcpSession.ForgetRemoteSession()
-				invalidated++
-			}
-		}
-		smContext.SMLock.Unlock()
-		return true
-	})
-	return invalidated
-}
-
 // CollectAssociationReleasePDUSessions returns each PDU Session that currently
 // has a live PFCP session on this UPF. A PDU Session is returned only once even
 // if its internal representation contains more than one matching PFCP context.

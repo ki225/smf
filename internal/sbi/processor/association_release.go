@@ -114,6 +114,10 @@ func (p *Processor) terminateAssociationAffectedPDUSession(
 	if !pduSessionUsesUPF(smContext, releasingUPF) {
 		return 0, 0, nil
 	}
+	if err := p.beginSessionOperation(smContext); err != nil {
+		return 0, 0, err
+	}
+	defer p.endSessionOperation(smContext)
 
 	var deletionErrors []error
 	for _, sessionContext := range smContext.PFCPContext {

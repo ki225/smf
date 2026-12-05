@@ -767,6 +767,17 @@ func (p *Processor) retryChargingSession(ctx context.Context, sm *smf_context.SM
 		return
 	}
 	defer sm.SMLock.Unlock()
+	if err := p.beginSessionCleanup(sm); err != nil {
+		if errors.Is(err, ErrSMContextOwnershipLost) {
+			p.chargingWork.Delete(sm.Ref)
+			p.chargingReleases.Delete(sm.Ref)
+			p.snapshotRetries.Delete(sm)
+		} else {
+			sm.Log.Warnf("Reserve SM context retry operation: %v", err)
+		}
+		return
+	}
+	defer p.endSessionOperation(sm)
 	p.retryChargingWork(ctx, sm, now)
 	p.retryChargingRelease(ctx, sm, now)
 	p.retrySMContextSnapshot(ctx, sm, now)

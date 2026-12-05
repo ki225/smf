@@ -107,6 +107,9 @@ type SMContext struct {
 	// PersistenceAttempted is guarded by SMLock. A timed-out write may still
 	// have reached MongoDB, so release must remove that record as well.
 	PersistenceAttempted bool
+	// These belong to this process's claim and are guarded by SMLock.
+	OwnershipGeneration int64
+	OwnershipOperation  string
 
 	LocalSEID  uint64
 	RemoteSEID uint64
@@ -390,11 +393,17 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
 
 // *** add unit test ***//
 func GetSMContextByRef(ref string) *SMContext {
-	var smCtx *SMContext
-	if value, ok := smContextPool.Load(ref); ok {
-		smCtx = value.(*SMContext)
+	value, ok := smContextPool.Load(ref)
+	if !ok {
+		// The SBI Location uses the UUID, while the in-memory pool uses its URN.
+		if id, err := uuid.Parse(ref); err == nil && ref != id.URN() {
+			value, ok = smContextPool.Load(id.URN())
+		}
 	}
-	return smCtx
+	if !ok {
+		return nil
+	}
+	return value.(*SMContext)
 }
 
 func GetSMContextById(id string, pduSessID int32) *SMContext {

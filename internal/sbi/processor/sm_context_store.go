@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -36,9 +37,9 @@ var (
 )
 
 type smContextStore interface {
-	save(context.Context, smf_context.SMContextSnapshot) error
+	save(context.Context, smf_context.SMContextSnapshot, smContextOwnership) error
 	load(context.Context, string) (*smf_context.SMContextSnapshot, error)
-	delete(context.Context, string) error
+	delete(context.Context, string, smContextOwnership) error
 }
 
 type mongoSMContextStore struct {
@@ -49,7 +50,10 @@ type smContextDocument struct {
 	Ref     string `bson:"_id"`
 	Version int    `bson:"version"`
 	// JSON preserves the full unsigned PFCP SEID range without BSON int64 conversion.
-	Payload []byte `bson:"payload"`
+	Payload    []byte `bson:"payload"`
+	OwnerID    string `bson:"ownerId,omitempty"`
+	Generation int64  `bson:"generation,omitempty"`
+	Operation  string `bson:"operation,omitempty"`
 }
 
 // ConnectSMContextStore is called before the SMF starts serving requests.
@@ -75,18 +79,24 @@ func (p *Processor) ConnectSMContextStore(ctx context.Context, uri, database str
 			SetWriteConcern(writeconcern.Majority()),
 	)
 	p.smContextStore = &mongoSMContextStore{collection: collection}
+	if p.sessionOwnerID == "" {
+		p.sessionOwnerID = uuid.NewString()
+	}
 	return closeClient, nil
 }
 
-func (s *mongoSMContextStore) save(ctx context.Context, snapshot smf_context.SMContextSnapshot) error {
+func (s *mongoSMContextStore) save(
+	ctx context.Context, snapshot smf_context.SMContextSnapshot, ownership smContextOwnership,
+) error {
 	payload, err := json.Marshal(snapshot)
 	if err != nil {
 		return fmt.Errorf("encode SM context: %w", err)
 	}
-	id := strings.TrimPrefix(snapshot.Ref, "urn:uuid:")
-	doc := smContextDocument{Ref: id, Version: smContextSchemaVersion, Payload: payload}
-	_, err = s.collection.ReplaceOne(ctx, bson.M{"_id": id}, doc, options.Replace().SetUpsert(true))
-	return err
+	filter := ownership.filter(snapshot.Ref)
+	filter["payload"] = bson.M{"$exists": true}
+	result, err := s.collection.UpdateOne(ctx, filter,
+		bson.M{"$set": bson.M{"version": smContextSchemaVersion, "payload": payload}})
+	return ownershipUpdateResult(result, err)
 }
 
 func (s *mongoSMContextStore) load(ctx context.Context, ref string) (*smf_context.SMContextSnapshot, error) {
@@ -98,6 +108,9 @@ func (s *mongoSMContextStore) load(ctx context.Context, ref string) (*smf_contex
 	}
 	if err != nil {
 		return nil, err
+	}
+	if len(doc.Payload) == 0 {
+		return nil, ErrSMContextNotFound
 	}
 	if doc.Version != smContextSchemaVersion {
 		return nil, fmt.Errorf("unsupported SM context version %d", doc.Version)
@@ -112,9 +125,10 @@ func (s *mongoSMContextStore) load(ctx context.Context, ref string) (*smf_contex
 	return &snapshot, nil
 }
 
-func (s *mongoSMContextStore) delete(ctx context.Context, ref string) error {
-	_, err := s.collection.DeleteOne(ctx, bson.M{"_id": strings.TrimPrefix(ref, "urn:uuid:")})
-	return err
+func (s *mongoSMContextStore) delete(ctx context.Context, ref string, ownership smContextOwnership) error {
+	// Retain the owner fence until asynchronous release cleanup finishes.
+	result, err := s.collection.UpdateOne(ctx, ownership.filter(ref), bson.M{"$unset": bson.M{"payload": ""}})
+	return ownershipUpdateResult(result, err)
 }
 
 // LoadSMContextSnapshot reads shared state without acquiring session ownership.
@@ -137,7 +151,7 @@ func (p *Processor) saveSMContextWithContext(ctx context.Context, sm *smf_contex
 		return nil
 	}
 	sm.PersistenceAttempted = true
-	if err := p.smContextStore.save(ctx, sm.Snapshot()); err != nil {
+	if err := p.smContextStore.save(ctx, sm.Snapshot(), p.sessionOwnership(sm)); err != nil {
 		return err
 	}
 	p.snapshotRetries.Delete(sm)
@@ -169,7 +183,7 @@ func (p *Processor) retrySMContextSnapshot(ctx context.Context, sm *smf_context.
 }
 
 func (p *Processor) persistNewSMContext(c *gin.Context, sm *smf_context.SMContext) bool {
-	if err := p.saveSMContext(sm); err != nil {
+	if err := p.createSMContextSnapshot(sm); err != nil {
 		sm.Log.Errorf("Save new SM context: %v", err)
 		p.makeEstRejectResAndReleaseSMContext(c, sm, nasie.Cause5GSM_NwFailure, smContextStoreProblem(c))
 		return false
@@ -179,7 +193,7 @@ func (p *Processor) persistNewSMContext(c *gin.Context, sm *smf_context.SMContex
 
 func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
 	p.snapshotRetries.Delete(sm)
-	if p.smContextStore == nil || !sm.PersistenceAttempted {
+	if p.smContextStore == nil || (!sm.PersistenceAttempted && sm.OwnershipGeneration == 0) {
 		return nil
 	}
 	for _, session := range sm.PFCPContext {
@@ -189,7 +203,7 @@ func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
 			return nil
 		}
 	}
-	if err := p.smContextStore.delete(context.Background(), sm.Ref); err != nil {
+	if err := p.smContextStore.delete(context.Background(), sm.Ref, p.sessionOwnership(sm)); err != nil {
 		return err
 	}
 	sm.PersistenceAttempted = false

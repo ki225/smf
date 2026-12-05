@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	pfcpMessage "github.com/wmnsk/go-pfcp/message"
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/nas/message"
@@ -34,11 +35,11 @@ type failingSMContextStore struct {
 	failDelete bool
 }
 
-func (failingSMContextStore) save(context.Context, smf_context.SMContextSnapshot) error {
+func (failingSMContextStore) save(context.Context, smf_context.SMContextSnapshot, smContextOwnership) error {
 	return errors.New("MongoDB unavailable")
 }
 
-func (s failingSMContextStore) delete(context.Context, string) error {
+func (s failingSMContextStore) delete(context.Context, string, smContextOwnership) error {
 	if s.failDelete {
 		return errors.New("MongoDB unavailable")
 	}
@@ -138,12 +139,14 @@ type recordingSMContextStore struct {
 	deleted  atomic.Bool
 }
 
-func (s *recordingSMContextStore) save(_ context.Context, snapshot smf_context.SMContextSnapshot) error {
+func (s *recordingSMContextStore) save(
+	_ context.Context, snapshot smf_context.SMContextSnapshot, _ smContextOwnership,
+) error {
 	s.snapshot = snapshot
 	return nil
 }
 
-func (s *recordingSMContextStore) delete(_ context.Context, _ string) error {
+func (s *recordingSMContextStore) delete(context.Context, string, smContextOwnership) error {
 	s.deleted.Store(true)
 	return nil
 }
@@ -185,7 +188,7 @@ func TestLocalReleasePreservesSnapshotWhenPFCPDeletionFails(t *testing.T) {
 	e.p.smContextStore = store
 	require.NoError(t, e.p.saveSMContext(e.sm))
 
-	e.p.HandlePDUSessionSMContextLocalRelease(e.sm, &models.Smf_PDUSess_SmContextCreateData{})
+	require.NoError(t, e.p.HandlePDUSessionSMContextLocalRelease(e.sm, &models.Smf_PDUSess_SmContextCreateData{}))
 
 	require.Positive(t, attempts)
 	require.True(t, releasedTestRemoved(e.sm.Ref))
@@ -210,7 +213,8 @@ func TestMongoSMContextLifecycle(t *testing.T) {
 
 		e.sm.SetState(smf_context.ActivePending)
 		require.NoError(t, os.WriteFile(refFile, []byte(e.sm.Ref), 0600))
-		require.NoError(t, e.p.saveSMContext(e.sm))
+		require.NoError(t, e.p.createSMContextSnapshot(e.sm))
+		require.NoError(t, e.p.finishSessionOperation(e.sm))
 		resp := e.update(t, releasedTestSetupResponse(t))
 		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 		return
@@ -224,7 +228,7 @@ func TestMongoSMContextLifecycle(t *testing.T) {
 	refFile := filepath.Join(t.TempDir(), "ref")
 	defer func() {
 		if ref, err := os.ReadFile(refFile); err == nil {
-			require.NoError(t, reader.smContextStore.delete(context.Background(), string(ref)))
+			deleteMongoTestSMContext(t, reader, string(ref))
 		}
 	}()
 	writer := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestMongoSMContextLifecycle$")
@@ -247,9 +251,10 @@ func TestMongoSMContextLifecycle(t *testing.T) {
 	closeRelease, err := released.p.ConnectSMContextStore(t.Context(), uri, testSMContextMongoDatabase)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, closeRelease()) }()
-	require.NoError(t, released.p.saveSMContext(released.sm))
+	require.NoError(t, released.p.createSMContextSnapshot(released.sm))
+	require.NoError(t, released.p.finishSessionOperation(released.sm))
 	defer func() {
-		require.NoError(t, reader.smContextStore.delete(context.Background(), released.sm.Ref))
+		deleteMongoTestSMContext(t, reader, released.sm.Ref)
 	}()
 	released.release()
 	rec := httptest.NewRecorder()
@@ -271,4 +276,11 @@ func TestMongoSMContextLifecycle(t *testing.T) {
 	_, err = disconnectedReader.LoadSMContextSnapshot(t.Context(), string(ref))
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrSMContextNotFound)
+}
+
+func deleteMongoTestSMContext(t *testing.T, p *Processor, ref string) {
+	t.Helper()
+	collection := p.smContextStore.(*mongoSMContextStore).collection
+	_, err := collection.DeleteOne(context.Background(), bson.M{"_id": strings.TrimPrefix(ref, "urn:uuid:")})
+	require.NoError(t, err)
 }

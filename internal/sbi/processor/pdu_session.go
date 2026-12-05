@@ -107,7 +107,12 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 
 	// Check duplicate SM Context
 	if dup_smCtx := smf_context.GetSMContextById(createData.Supi, createData.PduSessionId); dup_smCtx != nil {
-		p.HandlePDUSessionSMContextLocalRelease(dup_smCtx, createData)
+		if err := p.HandlePDUSessionSMContextLocalRelease(dup_smCtx, createData); err != nil {
+			dup_smCtx.Log.Warnf("Cannot replace duplicate SM context: %v", err)
+			p.makeEstRejectRes(c, establishmentRequest.PDUSessionID(), establishmentRequest.ProcedureTransactionID(),
+				nasie.Cause5GSM_NwFailure, smContextStoreProblem(c))
+			return
+		}
 	}
 
 	smContext := smf_context.NewSMContext(createData.Supi, createData.PduSessionId)
@@ -341,6 +346,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	needUnlock = false
 	go func() {
 		defer smContext.SMLock.Unlock()
+		defer p.endSessionOperation(smContext)
 
 		smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
@@ -426,6 +432,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+
+	if !p.allowSBISessionOperation(c, smContext) {
+		return
+	}
+	defer p.endSessionOperation(smContext)
 
 	var sendPFCPModification bool
 	var createdIndirectForwarding bool
@@ -1452,6 +1463,11 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
+	if !p.allowSBISessionOperation(c, smContext) {
+		return
+	}
+	defer p.endSessionOperation(smContext)
+
 	smContext.StopT3591()
 	smContext.StopT3592()
 
@@ -1555,6 +1571,14 @@ func (p *Processor) notifyOldAmfOfRelease(smContext *smf_context.SMContext, newS
 	if newStatusUri == smContext.SmStatusNotifyUri {
 		return
 	}
+	if p.sessionOwnerID != "" {
+		smContext.SMLock.Lock()
+		defer smContext.SMLock.Unlock()
+		if !p.allowSessionOperation(smContext) {
+			return
+		}
+		defer p.endSessionOperation(smContext)
+	}
 	problemDetails, err := p.Consumer().SendSMContextStatusNotification(smContext.SmStatusNotifyUri)
 	if problemDetails != nil {
 		smContext.Log.Warnf("Send SMContext Status Notification Problem[%+v]", problemDetails)
@@ -1567,9 +1591,14 @@ func (p *Processor) notifyOldAmfOfRelease(smContext *smf_context.SMContext, newS
 
 func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 	smContext *smf_context.SMContext, createData *models.Smf_PDUSess_SmContextCreateData,
-) {
+) error {
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+
+	if err := p.beginSessionOperation(smContext); err != nil {
+		return err
+	}
+	defer p.endSessionOperation(smContext)
 
 	if smContext.UeCmRegistered {
 		problemDetails, err := p.Consumer().UeCmDeregistration(smContext)
@@ -1611,6 +1640,7 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 		smContext.SetState(smf_context.InActivePending)
 	}
 	p.RemoveSMContextFromAllNF(smContext, false)
+	return nil
 }
 
 func (p *Processor) releaseSession(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
@@ -1706,6 +1736,11 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 			smContext.SMLock.Lock()
 			defer smContext.SMLock.Unlock()
 
+			if !p.allowSessionOperation(smContext) {
+				return
+			}
+			defer p.endSessionOperation(smContext)
+
 			rspData, errMsgTransfer := p.Consumer().
 				N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
 			if errMsgTransfer != nil {
@@ -1732,6 +1767,10 @@ func (p *Processor) handleT3592Expiry(smContext *smf_context.SMContext) {
 	smContext.Log.Warn("T3592 Expires 3 times, abort notification procedure")
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+	if !p.allowSessionOperation(smContext) {
+		return
+	}
+	defer p.endSessionOperation(smContext)
 	smContext.T3592 = nil
 	p.SendReleaseNotification(smContext)
 	if smf_context.GetSMContextByRef(smContext.Ref) == smContext {
@@ -1768,6 +1807,10 @@ func (p *Processor) sendGSMPDUSessionModificationCommand(smContext *smf_context.
 		smContext.T3591 = smf_context.NewTimer(t3591.ExpireTime, t3591.MaxRetryTimes, func(expireTimes int32) {
 			smContext.SMLock.Lock()
 			defer smContext.SMLock.Unlock()
+			if !p.allowSessionOperation(smContext) {
+				return
+			}
+			defer p.endSessionOperation(smContext)
 			rspData, errMsgTransfer := p.Consumer().
 				N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
 			if errMsgTransfer != nil {

@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -126,11 +127,31 @@ func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(
 		p.chargingReleases.CompareAndDelete(smContext.Ref, work)
 		return
 	}
+	if err := p.beginSessionCleanup(smContext); err != nil {
+		if errors.Is(err, ErrSMContextOwnershipLost) {
+			p.chargingReleases.CompareAndDelete(smContext.Ref, work)
+			smf_context.RemoveSMContext(smContext.Ref)
+			return
+		}
+		work.removalScheduled = false
+		work.retryAt = time.Now().Add(smContextStoreTimeout)
+		smContext.Log.Warnf("Reserve SM context cleanup: %v", err)
+		return
+	}
+	defer p.endSessionOperation(smContext)
 	if err := p.deleteSMContextSnapshot(smContext); err != nil {
 		work.removalScheduled = false
 		work.retryAt = time.Now().Add(smContextStoreTimeout)
 		smContext.Log.Warnf("Retry deleting persisted SM context: %v", err)
 		return
+	}
+	if !smContext.PersistenceAttempted {
+		if err := p.removeSessionOwnershipTombstone(smContext); err != nil {
+			work.removalScheduled = false
+			work.retryAt = time.Now().Add(smContextStoreTimeout)
+			smContext.Log.Warnf("Remove SM context ownership record: %v", err)
+			return
+		}
 	}
 	defer p.chargingReleases.CompareAndDelete(smContext.Ref, work)
 	if work.sendNotification && len(smContext.SmStatusNotifyUri) != 0 {
