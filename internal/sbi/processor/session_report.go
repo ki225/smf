@@ -59,7 +59,7 @@ func (p *Processor) HandleSessionReportRequest(
 	remoteSEID = pfcpContext.RemoteSEID
 	if err := p.beginSessionOperation(smContext); err != nil {
 		if errors.Is(err, ErrSMContextOwnershipLost) {
-			return ie.CauseSessionContextNotFound, remoteSEID
+			return ie.CauseSessionContextNotFound, 0
 		}
 		smContext.Log.Warnf("Reserve PFCP report operation: %v", err)
 		return ie.CauseSystemFailure, remoteSEID

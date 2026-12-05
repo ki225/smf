@@ -16,6 +16,7 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/util/metrics/sbi"
 )
 
 var ErrSMContextOwnershipLost = errors.New("SM context owner, generation, or operation no longer matches")
@@ -188,21 +189,28 @@ func (p *Processor) allowSessionOperation(sm *smf_context.SMContext) bool {
 	return true
 }
 
-func (p *Processor) allowSBISessionOperation(c *gin.Context, sm *smf_context.SMContext) bool {
+func (p *Processor) reserveSBISessionOperation(c *gin.Context, sm *smf_context.SMContext) *models.Smf_PDUSess_ExtProblemDetails {
 	err := p.beginSessionOperation(sm)
 	switch {
 	case err == nil:
-		return true
+		return nil
 	case errors.Is(err, ErrSMContextOwnershipLost):
-		c.Header("Content-Type", "application/problem+json")
-		c.JSON(http.StatusNotFound, models.ProblemDetails{
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, CONTEXT_NOT_FOUND)
+		return &models.Smf_PDUSess_ExtProblemDetails{
 			Status: http.StatusNotFound, Cause: CONTEXT_NOT_FOUND, Detail: "SM context is not owned by this SMF generation",
-		})
+		}
 	default:
 		sm.Log.Warnf("Reserve SM context operation: %v", err)
-		details := smContextStoreProblem(c)
-		c.Header("Content-Type", "application/problem+json")
-		c.JSON(http.StatusInternalServerError, models.ProblemDetails{Status: details.Status, Cause: details.Cause})
+		return smContextStoreProblem(c)
 	}
+}
+
+func (p *Processor) allowSBISessionOperation(c *gin.Context, sm *smf_context.SMContext) bool {
+	problem := p.reserveSBISessionOperation(c, sm)
+	if problem == nil {
+		return true
+	}
+	c.Header("Content-Type", "application/problem+json")
+	c.JSON(int(problem.Status), models.ProblemDetails{Status: problem.Status, Cause: problem.Cause, Detail: problem.Detail})
 	return false
 }

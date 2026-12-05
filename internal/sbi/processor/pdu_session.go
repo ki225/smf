@@ -433,7 +433,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	if !p.allowSBISessionOperation(c, smContext) {
+	if problem := p.reserveSBISessionOperation(c, smContext); problem != nil {
+		bodyError := models.Smf_PDUSess_SmContextUpdateError{Error: problem}
+		if body.JsonData != nil && body.JsonData.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
+			bodyError.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+		}
+		c.JSON(int(problem.Status), bodyError)
 		return
 	}
 	defer p.endSessionOperation(smContext)
@@ -1562,33 +1567,6 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 	p.RemoveSMContextFromAllNF(smContext, false)
 }
 
-// notifyOldAmfOfRelease sends the RELEASED notification to the callback URI the
-// released context was created with, but only when the incoming create carries
-// a different one: a same-URI registrant learns of the replacement through the
-// new context anyway. Terminal branches call it via `go` so a slow or
-// attacker-supplied URI cannot stall the release while SMLock is held.
-func (p *Processor) notifyOldAmfOfRelease(smContext *smf_context.SMContext, newStatusUri string) {
-	if newStatusUri == smContext.SmStatusNotifyUri {
-		return
-	}
-	if p.sessionOwnerID != "" {
-		smContext.SMLock.Lock()
-		defer smContext.SMLock.Unlock()
-		if !p.allowSessionOperation(smContext) {
-			return
-		}
-		defer p.endSessionOperation(smContext)
-	}
-	problemDetails, err := p.Consumer().SendSMContextStatusNotification(smContext.SmStatusNotifyUri)
-	if problemDetails != nil {
-		smContext.Log.Warnf("Send SMContext Status Notification Problem[%+v]", problemDetails)
-	} else if err != nil {
-		smContext.Log.Warnf("Send SMContext Status Notification Error[%v]", err)
-	} else {
-		smContext.Log.Traceln("Send SMContext Status Notification successfully")
-	}
-}
-
 func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 	smContext *smf_context.SMContext, createData *models.Smf_PDUSess_SmContextCreateData,
 ) error {
@@ -1632,14 +1610,23 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 		logger.CtxLog.Traceln("In case Unknown")
 	}
 
-	// Notify the old registrant even if charging fails, but retain the context
-	// and policy until settlement succeeds. PFCP release has already been attempted.
+	// Record the old AMF notification in the same continuation that removes
+	// this context. The worker can send it while charging is still pending.
+	if smContext.SmStatusNotifyUri != "" && smContext.SmStatusNotifyUri != createData.SmContextStatusUri {
+		p.queueSMContextRelease(smContext, false).notifyBeforeCleanup = true
+	}
 	chargingErr := p.ReleaseChargingSession(smContext)
-	go p.notifyOldAmfOfRelease(smContext, createData.SmContextStatusUri)
 	if chargingErr != nil {
 		smContext.SetState(smf_context.InActivePending)
 	}
 	p.RemoveSMContextFromAllNF(smContext, false)
+	if smContext.PFCPReleaseDone {
+		// Retire the released snapshot while holding ownership. The cleanup
+		// worker still needs the ownership record to notify the old AMF.
+		if err := p.deleteSMContextSnapshot(smContext); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

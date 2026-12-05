@@ -2,12 +2,16 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -78,7 +82,7 @@ func TestMongoSMContextOwnershipFencesStaleOperations(t *testing.T) {
 
 	update := e.update(t, releasedTestSetupResponse(t))
 	require.Equal(t, http.StatusNotFound, update.Code, update.Body.String())
-	require.Contains(t, update.Body.String(), "not owned by this SMF generation")
+	requireUpdateOwnershipError(t, update, http.StatusNotFound, CONTEXT_NOT_FOUND)
 	release := releaseResponseRequest(t, e.p, sm, chargingAMFRelease)
 	require.Equal(t, http.StatusNotFound, release.Code, release.Body.String())
 	require.ErrorIs(t, e.p.HandlePDUSessionSMContextLocalRelease(sm,
@@ -86,7 +90,7 @@ func TestMongoSMContextOwnershipFencesStaleOperations(t *testing.T) {
 	report := message.NewSessionReportRequest(0, 0, pfcpSession.LocalSEID, 1, 0, ie.NewReportType(0, 0, 0, 1))
 	cause, seid := e.p.HandleSessionReportRequest(report, nil)
 	require.Equal(t, ie.CauseSessionContextNotFound, cause)
-	require.Equal(t, uint64(200), seid)
+	require.Zero(t, seid)
 	require.Empty(t, e.pfcp.requests)
 	require.Equal(t, uint64(200), pfcpSession.RemoteSEID)
 
@@ -109,6 +113,128 @@ func TestMongoSMContextOwnershipFencesStaleOperations(t *testing.T) {
 	owner, err = winner.p.ReadSMContextOwner(t.Context(), ref)
 	require.NoError(t, err)
 	require.Equal(t, SMContextOwner{ID: winner.p.sessionOwnerID, Generation: 2}, owner)
+}
+
+func requireUpdateOwnershipError(t *testing.T, response *httptest.ResponseRecorder, status int, cause string) {
+	t.Helper()
+	require.Equal(t, status, response.Code, response.Body.String())
+	require.Contains(t, response.Header().Get("Content-Type"), "application/json")
+	var body models.Smf_PDUSess_SmContextUpdateError
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.NotNil(t, body.Error)
+	require.EqualValues(t, status, body.Error.Status)
+	require.Equal(t, cause, body.Error.Cause)
+}
+
+func TestMongoUpdateReservationFailureUsesSMContextUpdateError(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	uri := os.Getenv("SMF_TEST_MONGODB_URI")
+	if uri == "" {
+		t.Skip("set SMF_TEST_MONGODB_URI to run with MongoDB")
+	}
+	closeStore, err := e.p.ConnectSMContextStore(t.Context(), uri, testSMContextMongoDatabase)
+	require.NoError(t, err)
+	require.NoError(t, closeStore())
+	e.sm.OwnershipGeneration = 1
+
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+	body := releasedTestUpCnxState(models.Smf_PDUSess_UpCnxState_ACTIVATING)
+	e.p.HandlePDUSessionSMContextUpdate(c, body, e.sm.Ref)
+
+	requireUpdateOwnershipError(t, response, http.StatusInternalServerError, "SYSTEM_FAILURE")
+	var result models.Smf_PDUSess_SmContextUpdateError
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
+	require.Equal(t, models.Smf_PDUSess_UpCnxState_DEACTIVATED, result.UpCnxState)
+	require.Equal(t, models.Smf_PDUSess_UpCnxState_ACTIVATED, e.sm.UpCnxState)
+	require.Empty(t, e.pfcp.requests)
+}
+
+func TestMongoEventExposureReservesOwnershipThroughDownstreamCreate(t *testing.T) {
+	p, contender := newEventExposureProcessor(t), &Processor{}
+	connectOwnershipTestStore(t, p)
+	connectOwnershipTestStore(t, contender)
+	var ref string
+	var downstreamCalls atomic.Int32
+	claimErrors := make(chan error, 1)
+	server := newUnencryptedHTTP2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		downstreamCalls.Add(1)
+		var request models.Upf_EvtExpos_CreateEventSubscription
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		_, err := contender.AcquireSMContextOwnership(r.Context(), ref, 1)
+		claimErrors <- err
+		location := "http://" + r.Host + "/nupf-ee/v1/ee-subscriptions/downstream-owner"
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusCreated)
+		require.NoError(t, json.NewEncoder(w).Encode(models.Upf_EvtExpos_CreatedEventSubscription{
+			Subscription: request.Subscription, SubscriptionId: location,
+		}))
+	}))
+	sm := setupEventExposureSession(t, server.URL)
+	ref = sm.Ref
+	t.Cleanup(func() { deleteMongoTestSMContext(t, p, ref) })
+	require.NoError(t, p.createSMContextSnapshot(sm))
+	require.NoError(t, p.finishSessionOperation(sm))
+
+	request := validEventExposureRequestForTest()
+	result, problem := p.CreateEventExposureSubscription(t.Context(), request, true)
+	require.Nil(t, problem)
+	require.NotNil(t, result)
+	require.ErrorIs(t, <-claimErrors, ErrSMContextOwnershipLost)
+	require.Nil(t, p.DeleteEventExposureSubscription(t.Context(), result.Response.SubId))
+
+	_, err := contender.AcquireSMContextOwnership(t.Context(), ref, 1)
+	require.NoError(t, err)
+	result, problem = p.CreateEventExposureSubscription(t.Context(), request, true)
+	require.Nil(t, result)
+	require.NotNil(t, problem)
+	require.Equal(t, http.StatusNotFound, problem.Status)
+	require.EqualValues(t, 1, downstreamCalls.Load())
+}
+
+func TestMongoDuplicateReleaseNotifiesOldAMFBeforeOwnershipIsRemoved(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	connectOwnershipTestStore(t, e.p)
+	observer := &Processor{}
+	connectOwnershipTestStore(t, observer)
+	ref := e.sm.Ref
+	t.Cleanup(func() { deleteMongoTestSMContext(t, e.p, ref) })
+	var notifications atomic.Int32
+	server := newUnencryptedHTTP2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/old-amf", r.URL.Path)
+		var notification models.Smf_PDUSess_SmContextStatusNotification
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&notification))
+		require.NotNil(t, notification.StatusInfo)
+		require.Equal(t, models.Smf_PDUSess_ResourceStatus_RELEASED, notification.StatusInfo.ResourceStatus)
+		var record smContextDocument
+		collection := observer.smContextStore.(*mongoSMContextStore).collection
+		filter := bson.M{"_id": strings.TrimPrefix(ref, "urn:uuid:")}
+		require.NoError(t, collection.FindOne(r.Context(), filter).Decode(&record))
+		require.NotEmpty(t, record.Operation)
+		require.Equal(t, e.p.sessionOwnerID, record.OwnerID)
+		require.Empty(t, record.Payload, "a replacement must not be able to claim the released snapshot")
+		notifications.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	e.sm.SmStatusNotifyUri = server.URL + "/old-amf"
+	require.NoError(t, e.p.createSMContextSnapshot(e.sm))
+	require.NoError(t, e.p.finishSessionOperation(e.sm))
+	e.release()
+
+	require.NoError(t, e.p.HandlePDUSessionSMContextLocalRelease(e.sm, &models.Smf_PDUSess_SmContextCreateData{
+		SmContextStatusUri: server.URL + "/new-amf",
+	}))
+
+	require.True(t, releasedTestRemoved(ref))
+	require.EqualValues(t, 1, notifications.Load())
+	_, err := observer.ReadSMContextOwner(t.Context(), ref)
+	require.ErrorIs(t, err, ErrSMContextNotFound)
 }
 
 func TestMongoSMContextOwnershipClaimsLegacySnapshot(t *testing.T) {
