@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
+	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
@@ -135,6 +136,15 @@ func (p *Processor) saveSMContext(sm *smf_context.SMContext) error {
 	return p.smContextStore.save(context.Background(), sm.Snapshot())
 }
 
+func (p *Processor) persistNewSMContext(c *gin.Context, sm *smf_context.SMContext) bool {
+	if err := p.saveSMContext(sm); err != nil {
+		sm.Log.Errorf("Save new SM context: %v", err)
+		p.makeEstRejectResAndReleaseSMContext(c, sm, nasie.Cause5GSM_NwFailure, smContextStoreProblem(c))
+		return false
+	}
+	return true
+}
+
 func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
 	if p.smContextStore == nil || !sm.PersistenceAttempted {
 		return nil
@@ -164,9 +174,13 @@ func (p *Processor) renderStoredSMContextUpdate(
 	}
 	if err != nil {
 		sm.Log.Errorf("Persist updated SM context: %v", err)
-		c.JSON(http.StatusInternalServerError, models.Smf_PDUSess_SmContextUpdateError{
-			Error: smContextStoreProblem(c),
-		})
+		body := models.Smf_PDUSess_SmContextUpdateError{Error: smContextStoreProblem(c)}
+		if response.JsonData.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
+			// AMF will not receive the N2 setup request carried by the success response.
+			sm.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+			body.UpCnxState = sm.UpCnxState
+		}
+		c.JSON(http.StatusInternalServerError, body)
 		return
 	}
 	c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})

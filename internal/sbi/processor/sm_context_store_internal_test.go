@@ -20,6 +20,9 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 	pfcpMessage "github.com/wmnsk/go-pfcp/message"
 
+	nasie "github.com/free5gc/nas/ie"
+	"github.com/free5gc/nas/message"
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 )
@@ -28,14 +31,78 @@ const testSMContextMongoDatabase = "smf_context_integration"
 
 type failingSMContextStore struct {
 	smContextStore
+	failDelete bool
 }
 
 func (failingSMContextStore) save(context.Context, smf_context.SMContextSnapshot) error {
 	return errors.New("MongoDB unavailable")
 }
 
-func (failingSMContextStore) delete(context.Context, string) error {
-	return errors.New("MongoDB unavailable")
+func (s failingSMContextStore) delete(context.Context, string) error {
+	if s.failDelete {
+		return errors.New("MongoDB unavailable")
+	}
+	return nil
+}
+
+func TestInitialSMContextWriteFailureReturnsEstablishmentReject(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	clear(e.sm.PFCPContext)
+	e.sm.SetState(smf_context.ActivePending)
+	e.sm.Pti = 3
+	e.p.smContextStore = failingSMContextStore{}
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+
+	e.sm.SMLock.Lock()
+	saved := e.p.persistNewSMContext(c, e.sm)
+	e.sm.SMLock.Unlock()
+
+	require.False(t, saved)
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	contentType := response.Header().Get("Content-Type")
+	require.Contains(t, contentType, "multipart/related")
+	var body models.PostSmContextsResponse403
+	require.NoError(t, openapi.Deserialize(&body, response.Body.Bytes(), contentType))
+	require.NotNil(t, body.JsonData)
+	require.NotNil(t, body.JsonData.Error)
+	require.Equal(t, int32(http.StatusInternalServerError), body.JsonData.Error.Status)
+	require.Equal(t, "SYSTEM_FAILURE", body.JsonData.Error.Cause)
+	require.NotNil(t, body.JsonData.N1SmMsg)
+	require.NotNil(t, body.BinaryDataN1SmMessage)
+	require.Equal(t, body.JsonData.N1SmMsg.ContentId, body.BinaryDataN1SmMessage.ContentID)
+	nas, err := message.ParseGSM(body.BinaryDataN1SmMessage.Content)
+	require.NoError(t, err)
+	reject, ok := nas.(*message.PDUSessEstRej)
+	require.True(t, ok, "N1 part is %T", nas)
+	require.Equal(t, uint8(e.sm.PDUSessionID), reject.PDUSessId)
+	require.Equal(t, uint8(3), reject.PTI)
+	require.Equal(t, nasie.Cause5GSM_NwFailure, reject.Cause5GSM.Value)
+	require.True(t, releasedTestRemoved(e.sm.Ref))
+}
+
+func TestActivationWriteFailureReturnsDeactivated(t *testing.T) {
+	e, _ := newFTEIDTestEnv(t, nil, false)
+	e.sm.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+	e.sm.SetState(smf_context.Active)
+	e.p.smContextStore = failingSMContextStore{}
+	_, err := smf_context.BuildPDUSessionResourceSetupRequestTransfer(e.sm)
+	require.NoError(t, err)
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+
+	e.p.HandlePDUSessionSMContextUpdate(c, releasedTestUpCnxState(models.Smf_PDUSess_UpCnxState_ACTIVATING), e.sm.Ref)
+
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	require.Contains(t, response.Header().Get("Content-Type"), "application/json")
+	var body models.Smf_PDUSess_SmContextUpdateError
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.NotNil(t, body.Error)
+	require.Equal(t, "SYSTEM_FAILURE", body.Error.Cause)
+	require.Equal(t, models.Smf_PDUSess_UpCnxState_DEACTIVATED, body.UpCnxState)
+	require.Equal(t, models.Smf_PDUSess_UpCnxState_DEACTIVATED, e.sm.UpCnxState)
+	require.Equal(t, smf_context.Active, e.sm.State())
 }
 
 func TestSMContextUpdateReportsPersistenceFailure(t *testing.T) {
@@ -55,7 +122,7 @@ func TestSMContextReleaseReportsPersistenceFailure(t *testing.T) {
 	e := newReleasedTestEnv(t)
 	e.release()
 	e.sm.PersistenceAttempted = true
-	e.p.smContextStore = failingSMContextStore{}
+	e.p.smContextStore = failingSMContextStore{failDelete: true}
 	response := releaseResponseRequest(t, e.p, e.sm, chargingAMFRelease)
 	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
 	require.Equal(t, "application/problem+json", response.Header().Get("Content-Type"))

@@ -332,12 +332,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
-	if err := p.saveSMContext(smContext); err != nil {
-		smContext.Log.Errorf("Save new SM context: %v", err)
-		p.RemoveSMContextFromAllNF(smContext, false)
-		c.JSON(http.StatusInternalServerError, models.Smf_PDUSess_SmContextCreateError{
-			Error: smContextStoreProblem(c),
-		})
+	if !p.persistNewSMContext(c, smContext) {
 		return
 	}
 
@@ -1663,10 +1658,7 @@ func (p *Processor) makeEstRejectRes(
 	sbiError *models.Smf_PDUSess_ExtProblemDetails,
 ) {
 	postSmContextsError := models.PostSmContextsResponse403{
-		JsonData: &models.Smf_PDUSess_SmContextCreateError{
-			Error:   sbiError,
-			N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
-		},
+		JsonData: &models.Smf_PDUSess_SmContextCreateError{Error: sbiError},
 	}
 	reject := &message.PDUSessEstRej{
 		PDUSessId: pduSessionID,
@@ -1676,7 +1668,9 @@ func (p *Processor) makeEstRejectRes(
 	if buf, err := reject.MarshalBinary(); err != nil {
 		logger.PduSessLog.Errorf("Build GSM PDUSessionEstablishmentReject failed: %+v", err)
 	} else {
-		postSmContextsError.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+		const n1ContentID = "n1SmMsg"
+		postSmContextsError.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: n1ContentID}
+		postSmContextsError.BinaryDataN1SmMessage = related(n1ContentID, buf)
 	}
 	p.nasErrorResponse(c, int(sbiError.Status), postSmContextsError)
 }
@@ -1800,6 +1794,7 @@ func (p *Processor) nasErrorResponse(
 	status int,
 	errBody models.PostSmContextsResponse403,
 ) {
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errBody.JsonData.Error.Cause)
 	switch status {
 	case http.StatusForbidden,
 		http.StatusNotFound,
@@ -1820,6 +1815,5 @@ func (p *Processor) nasErrorResponse(
 			return
 		}
 	}
-	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errBody.JsonData.Error.Cause)
-	c.JSON(status, errBody)
+	c.JSON(status, errBody.JsonData)
 }
