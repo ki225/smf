@@ -174,7 +174,12 @@ func (p *Processor) renderStoredSMContextUpdate(
 	}
 	if err != nil {
 		sm.Log.Errorf("Persist updated SM context: %v", err)
-		body := models.Smf_PDUSess_SmContextUpdateError{Error: smContextStoreProblem(c)}
+		problem := smContextStoreProblem(c)
+		if response.JsonData.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_CFM {
+			renderModifyIndicationError(c, sm, problem)
+			return
+		}
+		body := models.Smf_PDUSess_SmContextUpdateError{Error: problem}
 		if response.JsonData.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
 			// AMF will not receive the N2 setup request carried by the success response.
 			sm.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED

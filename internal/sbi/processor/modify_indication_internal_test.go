@@ -399,6 +399,32 @@ func TestModifyIndicationSplitIsConfirmed(t *testing.T) {
 	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
 }
 
+func TestModifyIndicationWriteFailureReturnsUnsuccessfulTransfer(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	e.p.smContextStore = failingSMContextStore{}
+
+	rec := e.sendModifyIndication(t, modIndSplitTransfer())
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	contentType := rec.Header().Get("Content-Type")
+	require.Contains(t, contentType, "multipart/related")
+	var rsp models.UpdateSmContextResponse403
+	require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), contentType))
+	require.NotNil(t, rsp.JsonData)
+	require.NotNil(t, rsp.JsonData.Error)
+	require.Equal(t, int32(http.StatusInternalServerError), rsp.JsonData.Error.Status)
+	require.Equal(t, "SYSTEM_FAILURE", rsp.JsonData.Error.Cause)
+	require.Equal(t, models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND_FAIL, rsp.JsonData.N2SmInfoType)
+	require.NotNil(t, rsp.JsonData.N2SmInfo)
+	require.NotNil(t, rsp.BinaryDataN2SmInformation)
+	require.Equal(t, rsp.JsonData.N2SmInfo.ContentId, rsp.BinaryDataN2SmInformation.ContentID)
+	var unsuccessful ngapie.PDUSessionResourceModifyIndicationUnsuccessfulTransfer
+	require.NoError(t, ngapie.UnmarshalBinary(rsp.BinaryDataN2SmInformation.Content, &unsuccessful))
+	require.NotNil(t, unsuccessful.Cause)
+	require.Len(t, e.pfcp.requests, 1, "the UPF accepted the modification before the write failed")
+	require.Equal(t, smf_context.Active, e.sm.State())
+}
+
 // A split the SMF accepted but the UPF refused is answered with the
 // Unsuccessful Transfer and leaves the session unsplit: the UPF keeps its
 // existing rules (TS 29.244 6.3.3.3). The gNB's next split indication is then
