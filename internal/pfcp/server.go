@@ -470,9 +470,9 @@ func (s *PfcpServer) sendRspTo(msg message.Message, addr *net.UDPAddr) error {
 		return fmt.Errorf("PFCP response transaction for %v sequence %#x was not found", addr, msg.Sequence())
 	}
 	if err := rx.send(msg); err != nil {
-		// A failed local write must not leave a cached response behind. The UPF
-		// can retransmit the request and receive a freshly handled response.
-		rx.stop()
+		if !rx.hasCachedResponse() {
+			rx.stop()
+		}
 		return err
 	}
 	return nil

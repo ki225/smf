@@ -41,6 +41,8 @@ type PFCPSessionSnapshot struct {
 	NodeID           pfcptype.NodeID
 	LocalSEID        uint64
 	RemoteSEID       uint64
+	CPAddress        net.IP `json:",omitempty"`
+	PreviousCPFSEID  *FSEID `json:",omitempty"`
 	ChosenFTEIDs     map[uint8]*pfcptype.FTEID
 	TrafficEndpoints map[uint8]bool
 	Rules            map[uint16]PFCPRuleSnapshot
@@ -110,5 +112,13 @@ func (sm *SMContext) Snapshot() SMContextSnapshot {
 func (sm *SMContext) SnapshotForRecovery() SMContextSnapshot {
 	record := sm.Snapshot()
 	record.Recovery = sm.recoverySnapshot()
+	// Keep report identities during procedures that temporarily make the
+	// context ineligible for takeover. An existing session is still known.
+	address := GetSelf().ExternalIP()
+	for key, entry := range record.PFCPSessions {
+		entry.CPAddress = address
+		entry.PreviousCPFSEID = sm.PFCPContext[key].PreviousCPFSEID
+		record.PFCPSessions[key] = entry
+	}
 	return record
 }

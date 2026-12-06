@@ -21,6 +21,25 @@ func (p *Processor) HandleSessionReportRequest(
 	request *message.SessionReportRequest,
 	remote *net.UDPAddr,
 ) (cause uint8, remoteSEID uint64) {
+	cause, remoteSEID, _ = p.HandleSessionReportRequestWithIEs(request, remote)
+	return cause, remoteSEID
+}
+
+// HandleSessionReportRequestWithIEs also returns the relocation IEs for a
+// Session Report that was sent to an alternate SMF.
+func (p *Processor) HandleSessionReportRequestWithIEs(
+	request *message.SessionReportRequest, remote *net.UDPAddr,
+) (uint8, uint64, []*ie.IE) {
+	if request != nil && request.SEID() == 0 && p.takeoverSet != "" {
+		return p.handleReroutedSessionReport(request, remote)
+	}
+	cause, seid := p.handleLocalSessionReport(request, remote)
+	return cause, seid, nil
+}
+
+func (p *Processor) handleLocalSessionReport(
+	request *message.SessionReportRequest, remote *net.UDPAddr,
+) (cause uint8, remoteSEID uint64) {
 	if request == nil {
 		return ie.CauseMandatoryIEMissing, 0
 	}
@@ -54,7 +73,12 @@ func (p *Processor) HandleSessionReportRequest(
 
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+	return p.processSessionReportLocked(smContext, request, localSEID, remote)
+}
 
+func (p *Processor) processSessionReportLocked(
+	smContext *smf_context.SMContext, request *message.SessionReportRequest, localSEID uint64, remote *net.UDPAddr,
+) (cause uint8, remoteSEID uint64) {
 	upfNodeID := smContext.GetNodeIDByLocalSEID(localSEID)
 	upfAddress := upfNodeID.ResolveNodeIdToIp()
 	if upfAddress.IsUnspecified() {

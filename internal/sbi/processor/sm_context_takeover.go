@@ -74,6 +74,11 @@ func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string, e
 		return err
 	}
 	setID = strings.ToLower(setID)
+	if _, err := store.collection.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "takeoverSet", Value: 1}, {Key: "reportFSEIDs", Value: 1}},
+	}); err != nil {
+		return fmt.Errorf("index PFCP Report identity: %w", err)
+	}
 	if err := heartbeat(); err != nil {
 		return fmt.Errorf("register SM context owner: %w", err)
 	}
@@ -200,8 +205,14 @@ func (p *Processor) finishRejectedTakeover(store *mongoSMContextStore, work *pen
 	}
 	// Retain the snapshot and its increased generation. With no current
 	// owner, any eligible SMF can make the next attempt immediately.
-	if _, err := store.collection.UpdateOne(context.Background(), filter,
-		bson.M{"$unset": bson.M{"operation": "", "ownerId": "", "takeoverPhase": "", "takeoverEnterpriseId": ""}}); err != nil {
+	unset := bson.M{"operation": "", "ownerId": "", "takeoverPhase": "", "takeoverEnterpriseId": ""}
+	write := bson.M{"$unset": unset}
+	if len(work.previous.ReportFSEIDs) != 0 {
+		write["$set"] = bson.M{"reportFSEIDs": work.previous.ReportFSEIDs}
+	} else {
+		unset["reportFSEIDs"] = ""
+	}
+	if _, err := store.collection.UpdateOne(context.Background(), filter, write); err != nil {
 		return err
 	}
 	p.removePendingTakeover(work, true)
@@ -310,14 +321,18 @@ func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pen
 	return err
 }
 
-func (p *Processor) beginTakeoverSend(store *mongoSMContextStore, sm *smf_context.SMContext) error {
+func (p *Processor) beginTakeoverSend(store *mongoSMContextStore, sm *smf_context.SMContext, reportKey string) error {
 	filter := p.sessionOwnership(sm).filter(sm.Ref)
 	filter["takeoverPhase"] = bson.M{"$in": bson.A{takeoverPrepared, takeoverSending}}
 	fields := bson.M{"takeoverPhase": takeoverSending}
 	if p.takeoverEnterpriseID != 0 {
 		fields["takeoverEnterpriseId"] = p.takeoverEnterpriseID
 	}
-	result, err := store.collection.UpdateOne(context.Background(), filter, bson.M{"$set": fields})
+	write := bson.M{"$set": fields}
+	if reportKey != "" {
+		write["$addToSet"] = bson.M{"reportFSEIDs": reportKey}
+	}
+	result, err := store.collection.UpdateOne(context.Background(), filter, write)
 	return ownershipUpdateResult(result, err)
 }
 
@@ -358,7 +373,7 @@ func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendin
 		ies = append(ies, newTakeoverGenerationIE(p.takeoverEnterpriseID, sm.OwnershipGeneration))
 	}
 	req := message.NewSessionModificationRequest(0, 0, session.RemoteSEID, 0, 0, ies...)
-	if err := p.beginTakeoverSend(store, sm); err != nil {
+	if err := p.beginTakeoverSend(store, sm, reportIdentityKey(nodeIP.String(), addr, session.LocalSEID)); err != nil {
 		return 0, false, err
 	}
 	reply, err := client.SendSessionModificationRequest(ctx, req, &net.UDPAddr{IP: nodeIP, Port: pfcpPeerPort}, session.LocalSEID)
