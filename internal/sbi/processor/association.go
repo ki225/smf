@@ -285,6 +285,12 @@ func cancelUPFAssociation(upf *smf_context.UPF) {
 
 func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string) {
 	logger.MainLog.Infof("Release all resources of UPF %s", upfStr)
+	// Identifiers from the old association are invalid in this process even if
+	// the ownership store is unavailable. The reservation protects NF and
+	// persisted state below.
+	if invalidated := upf.InvalidatePFCPSessions(); invalidated != 0 {
+		logger.MainLog.Infof("Invalidated %d PFCP sessions for UPF%s", invalidated, upfStr)
+	}
 	upf.ProcEachSMContext(func(smContext *smf_context.SMContext) {
 		smContext.SMLock.Lock()
 		defer smContext.SMLock.Unlock()
@@ -292,11 +298,6 @@ func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string
 			return
 		}
 		defer p.endSessionOperation(smContext)
-		for _, session := range smContext.PFCPContext {
-			if session != nil && session.NodeID.EqualsTo(&upf.NodeID) && session.RemoteSEID != 0 {
-				session.ForgetRemoteSession()
-			}
-		}
 		switch smContext.State() {
 		case smf_context.Active, smf_context.ModificationPending, smf_context.PFCPModification:
 			needToSendNotify, removeContext := p.requestAMFToReleasePDUResources(smContext)

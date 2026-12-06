@@ -21,6 +21,7 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 )
 
 func connectOwnershipTestStore(t *testing.T, p *Processor) {
@@ -170,6 +171,49 @@ func TestMongoUpdateReservationFailureUsesSMContextUpdateError(t *testing.T) {
 			require.Empty(t, e.pfcp.requests)
 		})
 	}
+}
+
+func TestMongoAssociationLossInvalidatesLocalPFCPIdentifiersWhenStoreIsDown(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	observer := &Processor{}
+	connectOwnershipTestStore(t, observer)
+	closeStore, err := e.p.ConnectSMContextStore(t.Context(), os.Getenv("SMF_TEST_MONGODB_URI"),
+		testSMContextMongoDatabase)
+	require.NoError(t, err)
+	ref := e.sm.Ref
+	t.Cleanup(func() { deleteMongoTestSMContext(t, observer, ref) })
+	upf := e.sm.Tunnel.DataPathPool[1].FirstDPNode.UPF
+	upfIP := upf.NodeID.String()
+	session := e.sm.PFCPContext[upfIP]
+	session.NodeID = upf.NodeID
+	session.RemoteSEID = 200
+	session.TrafficEndpointCreated(smf_context.UplinkChooseID, &pfcptype.FTEID{})
+
+	const unrelatedIP = "192.0.2.63"
+	e.sm.PFCPContext[unrelatedIP] = &smf_context.PFCPSessionContext{
+		NodeID:     pfcptype.NodeID{NodeIdType: pfcptype.NodeIdTypeIpv4Address, IP: net.ParseIP(unrelatedIP)},
+		RemoteSEID: 300,
+	}
+	require.NoError(t, e.p.createSMContextSnapshot(e.sm))
+	require.NoError(t, e.p.finishSessionOperation(e.sm))
+	require.NoError(t, closeStore())
+	upf.CancelAssociation()
+
+	e.p.ReleaseAllResourcesOfUPF(upf)
+	upf.EstablishAssociation(t.Context())
+
+	require.NoError(t, upf.IsAssociated())
+	require.Equal(t, uint64(1), session.LocalSEID)
+	require.Zero(t, session.RemoteSEID)
+	require.False(t, session.HasTrafficEndpoint(smf_context.UplinkChooseID))
+	require.Nil(t, e.sm.ChosenFTEID(upf, smf_context.UplinkChooseID))
+	require.Equal(t, uint64(300), e.sm.PFCPContext[unrelatedIP].RemoteSEID)
+	require.Same(t, e.sm, smf_context.GetSMContextByRef(ref))
+	require.Equal(t, smf_context.Active, e.sm.State())
+	require.Empty(t, e.pfcp.requests)
+	snapshot, err := observer.LoadSMContextSnapshot(t.Context(), ref)
+	require.NoError(t, err)
+	require.Equal(t, uint64(200), snapshot.PFCPSessions[upfIP].RemoteSEID)
 }
 
 func TestMongoUpdateReservationFailureReturnsMobilityUnsuccessfulTransfer(t *testing.T) {

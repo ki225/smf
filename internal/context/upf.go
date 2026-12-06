@@ -432,6 +432,28 @@ func (upf *UPF) ruleAllocationAvailableLocked() error {
 		upf.NodeID.ResolveNodeIdToIp().String())
 }
 
+// InvalidatePFCPSessions clears local peer identifiers before a new association
+// can be established. The retained local SEIDs still identify the SM contexts.
+func (upf *UPF) InvalidatePFCPSessions() int {
+	invalidated := 0
+	smContextPool.Range(func(_, value any) bool {
+		smContext, ok := value.(*SMContext)
+		if !ok || smContext == nil {
+			return true
+		}
+		smContext.SMLock.Lock()
+		defer smContext.SMLock.Unlock()
+		for _, session := range smContext.PFCPContext {
+			if session != nil && session.RemoteSEID != 0 && session.NodeID.EqualsTo(&upf.NodeID) {
+				session.ForgetRemoteSession()
+				invalidated++
+			}
+		}
+		return true
+	})
+	return invalidated
+}
+
 // CollectAssociationReleasePDUSessions returns each PDU Session that currently
 // has a live PFCP session on this UPF. A PDU Session is returned only once even
 // if its internal representation contains more than one matching PFCP context.
