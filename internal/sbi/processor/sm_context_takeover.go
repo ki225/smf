@@ -36,10 +36,13 @@ const (
 var errTakeoverUnavailable = errors.New("SM context takeover is unavailable")
 
 type pendingSMContextTakeover struct {
-	sm       *smf_context.SMContext
-	snapshot *smf_context.SMContextSnapshot
-	previous smContextDocument
-	rollback func()
+	sm        *smf_context.SMContext
+	snapshot  *smf_context.SMContextSnapshot
+	previous  smContextDocument
+	rollback  func()
+	accepted  bool
+	uncertain bool
+	rejection uint8
 }
 
 type takeoverReportPeer struct {
@@ -120,13 +123,12 @@ func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContex
 		}
 		p.pendingTakeovers.Store(ref, work)
 	}
+	if work.rejection != 0 {
+		return nil, p.finishRejectedTakeover(store, work)
+	}
 	if err := p.claimSMContextTakeover(store, work); err != nil {
 		if errors.Is(err, ErrSMContextOwnershipLost) {
-			for _, session := range work.sm.PFCPContext {
-				p.pendingTakeoverReports.Delete(session.LocalSEID)
-			}
-			work.rollback()
-			p.pendingTakeovers.Delete(ref)
+			p.removePendingTakeover(work, true)
 		}
 		return nil, err
 	}
@@ -135,13 +137,26 @@ func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContex
 			IP: session.NodeID.ResolveNodeIdToIp(), RemoteSEID: session.RemoteSEID,
 		})
 	}
-	if err := p.transferPFCPControl(work.sm, work.snapshot); err != nil {
-		return nil, err
+	if !work.accepted {
+		cause, sent, err := p.transferPFCPControl(work.sm, work.snapshot)
+		if err != nil {
+			work.uncertain = work.uncertain || sent
+			return nil, err
+		}
+		if cause != ie.CauseRequestAccepted {
+			if work.uncertain && cause != ie.CauseSessionContextNotFound {
+				// This rejection only applies to the latest attempt. A previous
+				// request with no response may already have moved N4 control.
+				return nil, fmt.Errorf("UPF rejected PFCP session takeover retry with cause %d", cause)
+			}
+			work.rejection = cause
+			return nil, p.finishRejectedTakeover(store, work)
+		}
+		work.accepted = true
 	}
-	// Keep the operation reserved if N4 times out or writing fails. The next
-	// request here retries the same modification and CP F-SEID.
+	// A confirmed N4 transfer needs only the persistence step on retry.
 	recovered := work.sm.SnapshotForRecovery()
-	if recovered.Recovery == nil {
+	if recovered.Recovery == nil || !recovered.Recovery.RecoveryTime.Equal(work.snapshot.Recovery.RecoveryTime) {
 		return nil, errors.New("restored SM context is no longer recoverable")
 	}
 	recovered.Recovery.InheritRecoverySubscription(work.snapshot.Recovery)
@@ -154,11 +169,37 @@ func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContex
 		return nil, err
 	}
 	p.endSessionOperation(work.sm)
+	p.removePendingTakeover(work, false)
+	return work.sm, nil
+}
+
+func (p *Processor) removePendingTakeover(work *pendingSMContextTakeover, discard bool) {
 	for _, session := range work.sm.PFCPContext {
 		p.pendingTakeoverReports.Delete(session.LocalSEID)
 	}
-	p.pendingTakeovers.Delete(ref)
-	return work.sm, nil
+	if discard {
+		work.rollback()
+	}
+	p.pendingTakeovers.Delete(work.sm.Ref)
+}
+
+func (p *Processor) finishRejectedTakeover(store *mongoSMContextStore, work *pendingSMContextTakeover) error {
+	filter := p.sessionOwnership(work.sm).filter(work.sm.Ref)
+	if work.rejection == ie.CauseSessionContextNotFound {
+		if _, err := store.collection.DeleteOne(context.Background(), filter); err != nil {
+			return err
+		}
+		p.removePendingTakeover(work, true)
+		return ErrSMContextNotFound
+	}
+	// Retain the snapshot and its increased generation. With no current
+	// owner, any eligible SMF can make the next attempt immediately.
+	if _, err := store.collection.UpdateOne(context.Background(), filter,
+		bson.M{"$unset": bson.M{"operation": "", "ownerId": ""}}); err != nil {
+		return err
+	}
+	p.removePendingTakeover(work, true)
+	return fmt.Errorf("UPF rejected PFCP session takeover with cause %d", work.rejection)
 }
 
 func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id string) (*pendingSMContextTakeover, error) {
@@ -170,18 +211,20 @@ func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id stri
 		}
 		return nil, err
 	}
-	if doc.OwnerID == "" || doc.OwnerID == p.sessionOwnerID || doc.Operation != "" ||
+	if doc.OwnerID == p.sessionOwnerID || doc.Operation != "" ||
 		doc.Generation < 1 || doc.Generation == math.MaxInt64 {
 		return nil, errTakeoverUnavailable
 	}
 	// MongoDB timestamps the owner heartbeat and evaluates expiry on the same clock.
-	expired := bson.M{"_id": doc.OwnerID, "set": p.takeoverSet,
-		"$expr": bson.M{"$lt": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
-	if err := store.takeoverOwners().FindOne(context.Background(), expired).Err(); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil, errTakeoverUnavailable
+	if doc.OwnerID != "" {
+		expired := bson.M{"_id": doc.OwnerID, "set": p.takeoverSet,
+			"$expr": bson.M{"$lt": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
+		if err := store.takeoverOwners().FindOne(context.Background(), expired).Err(); err != nil {
+			if errors.Is(err, mongo.ErrNoDocuments) {
+				return nil, errTakeoverUnavailable
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	snapshot, err := doc.snapshot(id)
 	if err != nil {
@@ -205,9 +248,13 @@ func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pen
 	prev, claim := work.previous, p.sessionOwnership(work.sm)
 	// Match the payload as well as the generation. The prior owner can finish
 	// an update in the same generation between our read and this CAS.
+	previous := bson.M{"ownerId": prev.OwnerID, "generation": prev.Generation,
+		"operation": bson.M{"$exists": false}, "payload": prev.Payload}
+	if prev.OwnerID == "" {
+		previous["ownerId"] = bson.M{"$exists": false}
+	}
 	filter := bson.M{"_id": prev.Ref, "takeoverSet": p.takeoverSet, "$or": bson.A{
-		bson.M{"ownerId": prev.OwnerID, "generation": prev.Generation,
-			"operation": bson.M{"$exists": false}, "payload": prev.Payload},
+		previous,
 		bson.M{"ownerId": claim.ownerID, "generation": claim.generation, "operation": claim.operation},
 	}}
 	result, err := store.collection.UpdateOne(context.Background(), filter, bson.M{"$set": bson.M{
@@ -216,30 +263,32 @@ func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pen
 	return ownershipUpdateResult(result, err)
 }
 
-func (p *Processor) transferPFCPControl(sm *smf_context.SMContext, snapshot *smf_context.SMContextSnapshot) error {
+func (p *Processor) transferPFCPControl(sm *smf_context.SMContext, snapshot *smf_context.SMContextSnapshot) (
+	cause uint8, attempted bool, err error,
+) {
 	client, ok := p.getActivePFCPClient().(SessionModificationPFCPClient)
 	if !ok {
-		return errors.New("PFCP Session Modification client is unavailable")
+		return 0, false, errors.New("PFCP Session Modification client is unavailable")
 	}
 	upf := sm.SelectedUPF.UPF
 	ctx, finish, err := upf.BeginSessionWork()
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	defer finish()
 	if !upf.RecoveryTimeStamp().Equal(snapshot.Recovery.RecoveryTime) {
-		return errors.New("UPF restarted since the snapshot was taken")
+		return 0, false, errors.New("UPF restarted since the snapshot was taken")
 	}
 	nodeIP := upf.NodeID.ResolveNodeIdToIp()
 	session := sm.PFCPContext[nodeIP.String()]
 	if session == nil {
-		return errors.New("no PFCP session for the persisted UPF")
+		return 0, false, errors.New("no PFCP session for the persisted UPF")
 	}
 	local := smf_context.GetSelf()
 	addr := local.ExternalIP()
 	nodeID := ie.NewNodeIDHeuristic(p.Config().Configuration.PFCP.NodeID)
 	if addr == nil || addr.IsUnspecified() || nodeID == nil {
-		return errors.New("local PFCP Node ID or CP F-SEID address is unavailable")
+		return 0, false, errors.New("local PFCP Node ID or CP F-SEID address is unavailable")
 	}
 	var ipv6 net.IP
 	if addr.To4() == nil {
@@ -249,19 +298,22 @@ func (p *Processor) transferPFCPControl(sm *smf_context.SMContext, snapshot *smf
 		nodeID, ie.NewFSEID(session.LocalSEID, addr.To4(), ipv6))
 	reply, err := client.SendSessionModificationRequest(ctx, req, &net.UDPAddr{IP: nodeIP, Port: pfcpPeerPort}, session.LocalSEID)
 	if err != nil {
-		return fmt.Errorf("transfer PFCP session control: %w", err)
+		return 0, true, fmt.Errorf("transfer PFCP session control: %w", err)
 	}
-	if reply == nil || reply.Cause == nil || reply.SEID() != session.LocalSEID {
-		return errors.New("invalid response to PFCP session takeover")
+	if reply == nil || reply.Cause == nil {
+		return 0, true, errors.New("invalid response to PFCP session takeover")
 	}
-	cause, err := reply.Cause.Cause()
+	cause, err = reply.Cause.Cause()
 	if err != nil {
-		return err
+		return 0, true, err
 	}
-	if cause != ie.CauseRequestAccepted {
-		return fmt.Errorf("UPF rejected PFCP session takeover with cause %d", cause)
+	if cause == ie.CauseRequestAccepted && reply.SEID() == session.LocalSEID {
+		return cause, true, nil
 	}
-	return nil
+	if cause >= ie.CauseRequestRejected && (reply.SEID() == session.LocalSEID || reply.SEID() == 0) {
+		return cause, true, nil
+	}
+	return 0, true, fmt.Errorf("unexpected PFCP session takeover result with cause %d and SEID %d", cause, reply.SEID())
 }
 
 func takeoverLookupProblem(c *gin.Context, ref string, err error) *models.Smf_PDUSess_ExtProblemDetails {

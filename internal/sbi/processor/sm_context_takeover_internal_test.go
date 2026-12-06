@@ -5,6 +5,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/wmnsk/go-pfcp/ie"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	smf_context "github.com/free5gc/smf/internal/context"
@@ -59,4 +60,54 @@ func TestMongoTakeoverClaimsExactSnapshot(t *testing.T) {
 	owner, err := winner.owner.ReadSMContextOwner(t.Context(), doc.Ref)
 	require.NoError(t, err)
 	require.Equal(t, SMContextOwner{ID: winner.owner.sessionOwnerID, Generation: 2, Busy: true}, owner)
+}
+
+func TestMongoRejectedTakeoverReleasesReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause uint8
+	}{
+		{"missing session", ie.CauseSessionContextNotFound},
+		{"takeover denied", ie.CauseRequestRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, c := &Processor{takeoverSet: "test.smfset.example.org"}, &Processor{takeoverSet: "test.smfset.example.org"}
+			connectOwnershipTestStore(t, b)
+			connectOwnershipTestStore(t, c)
+			store := b.smContextStore.(*mongoSMContextStore)
+			ref := uuid.New()
+			work := &pendingSMContextTakeover{
+				sm:        &smf_context.SMContext{Ref: ref.URN(), OwnershipGeneration: 2, OwnershipOperation: uuid.NewString()},
+				rejection: tc.cause,
+			}
+			discarded := false
+			work.rollback = func() { discarded = true }
+			b.pendingTakeovers.Store(work.sm.Ref, work)
+			doc := smContextDocument{Ref: ref.String(), Version: smContextSchemaVersion,
+				OwnerID: b.sessionOwnerID, Generation: 2, Operation: work.sm.OwnershipOperation,
+				Payload: []byte("snapshot"), TakeoverSet: b.takeoverSet}
+			_, err := store.collection.InsertOne(t.Context(), doc)
+			require.NoError(t, err)
+			t.Cleanup(func() { deleteMongoTestSMContext(t, b, ref.String()) })
+			err = b.finishRejectedTakeover(store, work)
+			require.True(t, discarded)
+			_, pending := b.pendingTakeovers.Load(work.sm.Ref)
+			require.False(t, pending)
+			if tc.cause == ie.CauseSessionContextNotFound {
+				require.ErrorIs(t, err, ErrSMContextNotFound)
+				_, err = b.ReadSMContextOwner(t.Context(), work.sm.Ref)
+				require.ErrorIs(t, err, ErrSMContextNotFound)
+				return
+			}
+			require.Error(t, err)
+			owner, err := b.ReadSMContextOwner(t.Context(), work.sm.Ref)
+			require.NoError(t, err)
+			require.Equal(t, SMContextOwner{Generation: 2}, owner)
+			doc.OwnerID, doc.Operation = "", ""
+			require.NoError(t, c.claimSMContextTakeover(store, &pendingSMContextTakeover{
+				previous: doc,
+				sm:       &smf_context.SMContext{Ref: work.sm.Ref, OwnershipGeneration: 3, OwnershipOperation: uuid.NewString()},
+			}))
+		})
+	}
 }
