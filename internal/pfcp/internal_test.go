@@ -1528,6 +1528,44 @@ func TestHandleSessionReportRequestWithoutHandler(t *testing.T) {
 	}
 }
 
+type relocatingSessionReportHandler struct{ fakeSessionReportHandler }
+
+func (f *relocatingSessionReportHandler) HandleSessionReportRequestWithIEs(
+	*message.SessionReportRequest, *net.UDPAddr,
+) (uint8, uint64, []*ie.IE) {
+	return ie.CauseRequestAccepted, 2, []*ie.IE{ie.NewFSEID(3, net.ParseIP("192.0.2.31").To4(), nil)}
+}
+
+func TestReroutedSessionReportResponseCarriesControllerNodeID(t *testing.T) {
+	const nodeID = "backup.smf.example.org"
+	server := NewPfcpServer(&fakeSmf{cfg: &factory.Config{Configuration: &factory.Configuration{
+		PFCP: &factory.PFCP{NodeID: nodeID},
+	}}}, "127.0.0.1")
+	server.SetSessionReportHandler(&relocatingSessionReportHandler{})
+	request := message.NewSessionReportRequest(0, 0, 0, 7, 0)
+	wire, err := server.handleSessionReportRequest(request, nil).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := message.ParseSessionReportResponse(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCause(t, response.Cause, ie.CauseRequestAccepted)
+	if response.CPFSEID == nil || response.SEID() != 2 || response.Sequence() != request.Sequence() {
+		t.Fatalf("unexpected Session Report Response: %v", response)
+	}
+	for _, field := range response.IEs {
+		if field.Type == ie.NodeID {
+			if actual, err := field.NodeID(); err != nil || actual != nodeID {
+				t.Fatalf("Node ID = %q, err = %v, want %q", actual, err, nodeID)
+			}
+			return
+		}
+	}
+	t.Fatal("response with CP F-SEID omitted the Node ID")
+}
+
 // Tests consolidated from transaction_rx_internal_test.go.
 func TestRxTimerPanicAbortsOnlyCurrentTransaction(t *testing.T) {
 	s := NewPfcpServer(&fakeSmf{cfg: &factory.Config{}}, "127.0.0.1")

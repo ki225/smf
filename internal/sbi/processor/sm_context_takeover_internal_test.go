@@ -151,8 +151,8 @@ func TestMongoInterruptedTakeoverClaims(t *testing.T) {
 			}
 			require.NoError(t, err)
 			old := &smf_context.SMContext{Ref: doc.Ref, OwnershipGeneration: 2, OwnershipOperation: doc.Operation}
-			require.ErrorIs(t, b.beginTakeoverSend(store, old), ErrSMContextOwnershipLost)
-			require.NoError(t, c.beginTakeoverSend(store, work.sm))
+			require.ErrorIs(t, b.beginTakeoverSend(store, old, ""), ErrSMContextOwnershipLost)
+			require.NoError(t, c.beginTakeoverSend(store, work.sm, "upf/10.0.0.1/0000000000000002"))
 			require.NoError(t, c.claimSMContextTakeover(store, work))
 			var persisted smContextDocument
 			require.NoError(t, store.collection.FindOne(t.Context(), bson.M{"_id": doc.Ref}).Decode(&persisted))
@@ -160,6 +160,7 @@ func TestMongoInterruptedTakeoverClaims(t *testing.T) {
 			require.Equal(t, int64(3), persisted.Generation)
 			require.Equal(t, takeoverSending, persisted.TakeoverPhase)
 			require.Equal(t, tc.nextPEN, persisted.TakeoverEnterpriseID)
+			require.Contains(t, persisted.ReportFSEIDs, "upf/10.0.0.1/0000000000000002")
 		})
 	}
 }

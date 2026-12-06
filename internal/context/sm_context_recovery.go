@@ -234,6 +234,9 @@ func PrepareSMContextRecovery(snapshot *SMContextSnapshot, upi *UserPlaneInforma
 		NodeID: upf.NodeID, LocalSEID: AllocateLocalSEID(), RemoteSEID: pfcp.RemoteSEID,
 		PDRs: data.PDRs, chosenFTEIDs: pfcp.ChosenFTEIDs, trafficEndpoints: pfcp.TrafficEndpoints,
 	}
+	if pfcp.CPAddress != nil {
+		sm.PFCPContext[nodeIP].PreviousCPFSEID = &FSEID{IP: pfcp.CPAddress, SEID: pfcp.LocalSEID}
+	}
 	if err := restoreRecoveryPaths(sm, upf, data); err != nil {
 		return nil, nil, err
 	}

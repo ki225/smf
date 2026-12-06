@@ -50,13 +50,14 @@ type smContextDocument struct {
 	Ref     string `bson:"_id"`
 	Version int    `bson:"version"`
 	// JSON preserves the full unsigned PFCP SEID range without BSON int64 conversion.
-	Payload              []byte `bson:"payload"`
-	OwnerID              string `bson:"ownerId,omitempty"`
-	Generation           int64  `bson:"generation,omitempty"`
-	Operation            string `bson:"operation,omitempty"`
-	TakeoverSet          string `bson:"takeoverSet,omitempty"`
-	TakeoverPhase        string `bson:"takeoverPhase,omitempty"`
-	TakeoverEnterpriseID uint16 `bson:"takeoverEnterpriseId,omitempty"`
+	Payload              []byte   `bson:"payload"`
+	OwnerID              string   `bson:"ownerId,omitempty"`
+	Generation           int64    `bson:"generation,omitempty"`
+	Operation            string   `bson:"operation,omitempty"`
+	TakeoverSet          string   `bson:"takeoverSet,omitempty"`
+	TakeoverPhase        string   `bson:"takeoverPhase,omitempty"`
+	TakeoverEnterpriseID uint16   `bson:"takeoverEnterpriseId,omitempty"`
+	ReportFSEIDs         []string `bson:"reportFSEIDs,omitempty"`
 }
 
 // ConnectSMContextStore is called before the SMF starts serving requests.
@@ -97,8 +98,15 @@ func (s *mongoSMContextStore) save(
 	}
 	filter := ownership.filter(snapshot.Ref)
 	filter["payload"] = bson.M{"$exists": true}
-	result, err := s.collection.UpdateOne(ctx, filter,
-		bson.M{"$set": bson.M{"version": smContextSchemaVersion, "payload": payload}})
+	fields := bson.M{"version": smContextSchemaVersion, "payload": payload}
+	if keys := snapshotReportKeys(snapshot); len(keys) > 0 {
+		fields["reportFSEIDs"] = keys
+	}
+	write := bson.M{"$set": fields}
+	if _, indexed := fields["reportFSEIDs"]; !indexed {
+		write["$unset"] = bson.M{"reportFSEIDs": ""}
+	}
+	result, err := s.collection.UpdateOne(ctx, filter, write)
 	return ownershipUpdateResult(result, err)
 }
 
@@ -134,7 +142,8 @@ func (doc *smContextDocument) snapshot(id string) (*smf_context.SMContextSnapsho
 
 func (s *mongoSMContextStore) delete(ctx context.Context, ref string, ownership smContextOwnership) error {
 	// Retain the owner fence until asynchronous release cleanup finishes.
-	result, err := s.collection.UpdateOne(ctx, ownership.filter(ref), bson.M{"$unset": bson.M{"payload": ""}})
+	result, err := s.collection.UpdateOne(ctx, ownership.filter(ref),
+		bson.M{"$unset": bson.M{"payload": "", "reportFSEIDs": ""}})
 	return ownershipUpdateResult(result, err)
 }
 

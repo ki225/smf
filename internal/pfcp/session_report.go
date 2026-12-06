@@ -14,6 +14,10 @@ type SessionReportHandler interface {
 	HandleSessionReportRequest(*message.SessionReportRequest, *net.UDPAddr) (cause uint8, remoteSEID uint64)
 }
 
+type sessionReportHandlerWithIEs interface {
+	HandleSessionReportRequestWithIEs(*message.SessionReportRequest, *net.UDPAddr) (cause uint8, remoteSEID uint64, ies []*ie.IE)
+}
+
 func (s *PfcpServer) SetSessionReportHandler(handler SessionReportHandler) {
 	s.sessionReportMu.Lock()
 	s.sessionReportHandler = handler
@@ -26,18 +30,29 @@ func (s *PfcpServer) handleSessionReportRequest(
 ) *message.SessionReportResponse {
 	cause := ie.CauseServiceNotSupported
 	remoteSEID := uint64(0)
+	var responseIEs []*ie.IE
 
 	s.sessionReportMu.RLock()
 	handler := s.sessionReportHandler
 	s.sessionReportMu.RUnlock()
 	if handler == nil {
 		s.log.Warn("reject PFCP Session Report Request: session report handler is not configured")
+	} else if extended, ok := handler.(sessionReportHandlerWithIEs); ok {
+		cause, remoteSEID, responseIEs = extended.HandleSessionReportRequestWithIEs(request, remote)
 	} else {
 		cause, remoteSEID = handler.HandleSessionReportRequest(request, remote)
 	}
 
-	return message.NewSessionReportResponse(
-		0, 0, remoteSEID, request.Sequence(), 0,
-		ie.NewCause(cause),
-	)
+	ies := append([]*ie.IE{ie.NewCause(cause)}, responseIEs...)
+	if cause == ie.CauseRequestAccepted {
+		for _, responseIE := range responseIEs {
+			if responseIE != nil && responseIE.Type == ie.FSEID {
+				if nodeID := s.localNodeIDIE(); nodeID != nil {
+					ies = append(ies, nodeID)
+				}
+				break
+			}
+		}
+	}
+	return message.NewSessionReportResponse(0, 0, remoteSEID, request.Sequence(), 0, ies...)
 }

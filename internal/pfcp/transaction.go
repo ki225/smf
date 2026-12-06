@@ -346,14 +346,26 @@ func (rx *RxTransaction) send(response message.Message) error {
 	// Keep the transaction claimed while the write is in progress. The main
 	// loop cannot process a duplicate request concurrently, and holding this
 	// lock prevents a timer or Stop from retiring the transaction mid-write.
-	if _, err := rx.server.conn.WriteToUDP(packet, rx.destAddr); err != nil {
-		return fmt.Errorf("send PFCP response transaction %q: %w", rx.id, err)
+	_, err := rx.server.conn.WriteToUDP(packet, rx.destAddr)
+	if err != nil {
+		report, rerouted := response.(*message.SessionReportResponse)
+		if !rerouted || report.CPFSEID == nil {
+			return fmt.Errorf("send PFCP response transaction %q: %w", rx.id, err)
+		}
+		// A rerouted report with a new CP F-SEID has already taken effect.
+		// Retain its response so a local send error cannot repeat the report.
 	}
 	rx.rsp = response
 	rx.msgBuf = packet
 	rx.handling = false
 	rx.resetTimerLocked()
-	return nil
+	return err
+}
+
+func (rx *RxTransaction) hasCachedResponse() bool {
+	rx.mu.Lock()
+	defer rx.mu.Unlock()
+	return len(rx.msgBuf) != 0
 }
 
 // recv returns true only for the first request. A duplicate request reuses the

@@ -74,6 +74,11 @@ func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string, e
 		return err
 	}
 	setID = strings.ToLower(setID)
+	if _, err := store.collection.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "takeoverSet", Value: 1}, {Key: "reportFSEIDs", Value: 1}},
+	}); err != nil {
+		return fmt.Errorf("index PFCP Report identity: %w", err)
+	}
 	if err := heartbeat(); err != nil {
 		return fmt.Errorf("register SM context owner: %w", err)
 	}
@@ -97,6 +102,10 @@ func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string, e
 }
 
 func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContext, error) {
+	return p.lookupOrTakeoverSMContextForReport(ref, "", nil)
+}
+
+func (p *Processor) lookupOrTakeoverSMContextForReport(ref, upf string, reportKeys []string) (*smf_context.SMContext, error) {
 	store, enabled := p.smContextStore.(*mongoSMContextStore)
 	if local := smf_context.GetSMContextByRef(ref); local != nil || !enabled || p.takeoverSet == "" {
 		return local, nil
@@ -120,7 +129,7 @@ func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContex
 	if pending {
 		work = value.(*pendingSMContextTakeover)
 	} else {
-		work, err = p.prepareSMContextTakeover(store, id.String())
+		work, err = p.prepareSMContextTakeover(store, id.String(), upf, reportKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -200,15 +209,21 @@ func (p *Processor) finishRejectedTakeover(store *mongoSMContextStore, work *pen
 	}
 	// Retain the snapshot and its increased generation. With no current
 	// owner, any eligible SMF can make the next attempt immediately.
-	if _, err := store.collection.UpdateOne(context.Background(), filter,
-		bson.M{"$unset": bson.M{"operation": "", "ownerId": "", "takeoverPhase": "", "takeoverEnterpriseId": ""}}); err != nil {
+	unset := bson.M{"operation": "", "ownerId": "", "takeoverPhase": "", "takeoverEnterpriseId": ""}
+	write := bson.M{"$unset": unset}
+	if len(work.previous.ReportFSEIDs) != 0 {
+		write["$set"] = bson.M{"reportFSEIDs": work.previous.ReportFSEIDs}
+	} else {
+		unset["reportFSEIDs"] = ""
+	}
+	if _, err := store.collection.UpdateOne(context.Background(), filter, write); err != nil {
 		return err
 	}
 	p.removePendingTakeover(work, true)
 	return fmt.Errorf("UPF rejected PFCP session takeover with cause %d", work.rejection)
 }
 
-func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id string) (*pendingSMContextTakeover, error) {
+func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id, upf string, reportKeys []string) (*pendingSMContextTakeover, error) {
 	var doc smContextDocument
 	filter := bson.M{"_id": id, "takeoverSet": p.takeoverSet, "payload": bson.M{"$exists": true}}
 	if err := store.collection.FindOne(context.Background(), filter).Decode(&doc); err != nil {
@@ -221,8 +236,16 @@ func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id stri
 		doc.Generation < 1 || doc.Generation == math.MaxInt64 {
 		return nil, errTakeoverUnavailable
 	}
+	snapshot, err := doc.snapshot(id)
+	if err != nil {
+		return nil, err
+	}
+	// A rerouted report identifies an unavailable N4 endpoint independently of
+	// the owner's database heartbeat. Only the current identity can authorize
+	// taking over from a live owner. The claim CAS still requires an idle session.
+	reportedCurrent := doc.Operation == "" && matchesCurrentReportIdentity(snapshot.PFCPSessions[upf], upf, reportKeys)
 	// MongoDB timestamps the owner heartbeat and evaluates expiry on the same clock.
-	if doc.OwnerID != "" {
+	if doc.OwnerID != "" && !reportedCurrent {
 		expired := bson.M{"_id": doc.OwnerID, "set": p.takeoverSet,
 			"$expr": bson.M{"$lt": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
 		if err := store.takeoverOwners().FindOne(context.Background(), expired).Err(); err != nil {
@@ -231,10 +254,6 @@ func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id stri
 			}
 			return nil, err
 		}
-	}
-	snapshot, err := doc.snapshot(id)
-	if err != nil {
-		return nil, err
 	}
 	if snapshot.Recovery == nil {
 		return nil, errTakeoverUnavailable
@@ -310,14 +329,18 @@ func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pen
 	return err
 }
 
-func (p *Processor) beginTakeoverSend(store *mongoSMContextStore, sm *smf_context.SMContext) error {
+func (p *Processor) beginTakeoverSend(store *mongoSMContextStore, sm *smf_context.SMContext, reportKey string) error {
 	filter := p.sessionOwnership(sm).filter(sm.Ref)
 	filter["takeoverPhase"] = bson.M{"$in": bson.A{takeoverPrepared, takeoverSending}}
 	fields := bson.M{"takeoverPhase": takeoverSending}
 	if p.takeoverEnterpriseID != 0 {
 		fields["takeoverEnterpriseId"] = p.takeoverEnterpriseID
 	}
-	result, err := store.collection.UpdateOne(context.Background(), filter, bson.M{"$set": fields})
+	write := bson.M{"$set": fields}
+	if reportKey != "" {
+		write["$addToSet"] = bson.M{"reportFSEIDs": reportKey}
+	}
+	result, err := store.collection.UpdateOne(context.Background(), filter, write)
 	return ownershipUpdateResult(result, err)
 }
 
@@ -358,7 +381,7 @@ func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendin
 		ies = append(ies, newTakeoverGenerationIE(p.takeoverEnterpriseID, sm.OwnershipGeneration))
 	}
 	req := message.NewSessionModificationRequest(0, 0, session.RemoteSEID, 0, 0, ies...)
-	if err := p.beginTakeoverSend(store, sm); err != nil {
+	if err := p.beginTakeoverSend(store, sm, reportIdentityKey(nodeIP.String(), addr, session.LocalSEID)); err != nil {
 		return 0, false, err
 	}
 	reply, err := client.SendSessionModificationRequest(ctx, req, &net.UDPAddr{IP: nodeIP, Port: pfcpPeerPort}, session.LocalSEID)

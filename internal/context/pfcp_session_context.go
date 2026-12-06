@@ -27,10 +27,11 @@ type FSEID struct {
 }
 
 type PFCPSessionContext struct {
-	PDRs       map[uint16]*PDR
-	NodeID     pfcptype.NodeID
-	LocalSEID  uint64
-	RemoteSEID uint64
+	PDRs            map[uint16]*PDR
+	NodeID          pfcptype.NodeID
+	LocalSEID       uint64
+	RemoteSEID      uint64
+	PreviousCPFSEID *FSEID
 	// The F-TEIDs that a UPF which allocates them chose, by the CHOOSE ID of
 	// the PDRs that asked for them (TS 29.244 5.5.3), or by the ID of the
 	// Traffic Endpoint that has it.
