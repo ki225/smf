@@ -85,7 +85,7 @@ func problemJSON(status int, cause string) map[string]any {
 	return map[string]any{"status": status, "cause": cause}
 }
 
-func TestRegisterSMFSet(t *testing.T) {
+func TestRegisterSMFDoesNotAdvertiseUnsupportedSet(t *testing.T) {
 	const setID = "setha.smfset.5gc.mnc093.mcc208"
 	cfg := newTestSmfConfig()
 	cfg.Configuration.NfSetId = setID
@@ -111,7 +111,7 @@ func TestRegisterSMFSet(t *testing.T) {
 		require.True(t, gock.IsDone())
 		profile := <-got
 		require.Equal(t, instanceID, profile.NfInstanceId)
-		require.Equal(t, []string{setID}, profile.NfSetIdList)
+		require.Empty(t, profile.NfSetIdList)
 	}
 }
 

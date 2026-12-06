@@ -9,7 +9,6 @@ import (
 )
 
 type NFProfile struct {
-	NfSetID          string
 	NFServices       *[]models.Nrf_NFMgmt_NFService
 	NFServiceVersion *[]models.Nrf_NFMgmt_NFServiceVersion
 	SMFInfo          *models.Nrf_NFMgmt_SmfInfo
@@ -19,7 +18,6 @@ type NFProfile struct {
 func (c *SMFContext) SetupNFProfile(nfProfileconfig *factory.Config) {
 	// Set time
 	nfSetupTime := time.Now()
-	c.NfProfile.NfSetID = nfProfileconfig.Configuration.NfSetId
 
 	// set NfServiceVersion
 	c.NfProfile.NFServiceVersion = &[]models.Nrf_NFMgmt_NFServiceVersion{

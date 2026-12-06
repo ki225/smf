@@ -89,6 +89,7 @@ func (i *Info) validate() (bool, error) {
 	return result, appendInvalid(err)
 }
 
+// Configuration accepts nfSetId for compatibility while SM context takeover is unavailable.
 type Configuration struct {
 	ReadIdleTimeout      *time.Duration       `yaml:"readIdleTimeout,omitempty" valid:"optional"`
 	PingTimeout          *time.Duration       `yaml:"pingTimeout,omitempty" valid:"optional"`
