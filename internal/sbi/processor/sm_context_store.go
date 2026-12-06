@@ -61,6 +61,8 @@ type smContextDocument struct {
 }
 
 // ConnectSMContextStore is called before the SMF starts serving requests.
+// TS 23.501 Annex C: secondary storage can retain NF context alongside the live copy.
+// This implementation uses MongoDB for snapshots.
 func (p *Processor) ConnectSMContextStore(ctx context.Context, uri, database string) (func() error, error) {
 	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetTimeout(smContextStoreTimeout))
 	if err != nil {
@@ -208,6 +210,8 @@ func (p *Processor) retrySMContextSnapshot(ctx context.Context, sm *smf_context.
 func (p *Processor) persistNewSMContext(c *gin.Context, sm *smf_context.SMContext) bool {
 	if err := p.createSMContextSnapshot(sm); err != nil {
 		sm.Log.Errorf("Save new SM context: %v", err)
+		// TS 29.502 5.2.2.2.1: include a NAS Establishment Reject when the
+		// Create request carried N1 SM information and the SMF can build a reply.
 		p.makeEstRejectResAndReleaseSMContext(c, sm, nasie.Cause5GSM_NwFailure, smContextStoreProblem(c))
 		return false
 	}
@@ -245,14 +249,15 @@ func (p *Processor) renderStoredSMContextUpdate(
 	if err != nil {
 		sm.Log.Errorf("Persist updated SM context: %v", err)
 		if response.JsonData.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_CFM {
-			// The UPF accepted the change. Confirm it to the RAN and retry storage
-			// independently so both ends use the same forwarding state.
+			// TS 29.502 5.2.2.3.7 step 2a: return Modify Confirm on success.
+			// Retry storage separately because N4 already applied the change.
 			p.snapshotRetries.Store(sm, time.Now().Add(smContextStoreTimeout))
 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 			return
 		}
 		body := models.Smf_PDUSess_SmContextUpdateError{Error: smContextStoreProblem(c)}
 		if response.JsonData.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
+			// TS 29.502 5.2.2.3.2.2: report DEACTIVATED when UP activation fails.
 			// AMF will not receive the N2 setup request carried by the success response.
 			sm.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
 			body.UpCnxState = sm.UpCnxState
@@ -263,6 +268,7 @@ func (p *Processor) renderStoredSMContextUpdate(
 	c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 }
 
+// TS 29.500 Table 5.2.7.2-1: SYSTEM_FAILURE maps to HTTP 500.
 func smContextStoreProblem(c *gin.Context) *models.Smf_PDUSess_ExtProblemDetails {
 	problem := &models.Smf_PDUSess_ExtProblemDetails{
 		Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE",

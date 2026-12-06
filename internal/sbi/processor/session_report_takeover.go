@@ -101,6 +101,8 @@ func (s *mongoSMContextStore) findReportContext(set string, keys []string) (smCo
 	return doc, cursor.Err()
 }
 
+// TS 29.244 5.22.3 (5): the receiving SMF takes control of a rerouted
+// session identified by its old CP F-SEID, or redirects to another SMF in the set.
 func (p *Processor) handleReroutedSessionReport(
 	request *message.SessionReportRequest, remote *net.UDPAddr,
 ) (uint8, uint64, []*ie.IE) {

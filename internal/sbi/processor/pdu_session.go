@@ -105,7 +105,8 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
-	// Check duplicate SM Context
+	// TS 29.502 5.2.2.2.1: replace the old context for the same PDU Session ID
+	// and notify its status URI if the new URI differs.
 	if dup_smCtx := smf_context.GetSMContextById(createData.Supi, createData.PduSessionId); dup_smCtx != nil {
 		if err := p.HandlePDUSessionSMContextLocalRelease(dup_smCtx, createData); err != nil {
 			dup_smCtx.Log.Warnf("Cannot replace duplicate SM context: %v", err)
@@ -1405,11 +1406,13 @@ func renderSMContextUpdateReservationError(
 	currentUPState models.Smf_PDUSess_UpCnxState,
 	problem *models.Smf_PDUSess_ExtProblemDetails,
 ) {
+	// TS 29.502 Table 6.1.3.3.4.2.2-2: procedure errors use SmContextUpdateError.
 	body := &models.Smf_PDUSess_SmContextUpdateError{Error: problem}
 	if request == nil {
 		c.JSON(int(problem.Status), body)
 		return
 	}
+	// TS 29.502 6.1.6.2.36: include upCnxState in errors for UP activation or deactivation.
 	switch request.UpCnxState {
 	case models.Smf_PDUSess_UpCnxState_ACTIVATING:
 		body.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
@@ -1426,9 +1429,11 @@ func renderSMContextUpdateReservationError(
 	var transfer []byte
 	var err error
 	switch {
+	// TS 29.502 5.2.2.3.3: carry the Path Switch Request Unsuccessful Transfer.
 	case request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ:
 		infoType = models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ_FAIL
 		transfer, err = smf_context.BuildPathSwitchRequestUnsuccessfulTransfer(cause)
+	// TS 29.502 5.2.2.3.4.2: carry the Handover Preparation Unsuccessful Transfer.
 	case request.HoState == models.Smf_PDUSess_HoState_PREPARING,
 		request.HoState == models.Smf_PDUSess_HoState_PREPARED,
 		request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
@@ -1539,6 +1544,8 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 		if err := p.deleteSMContextSnapshot(smContext); err != nil {
 			smContext.Log.Errorf("Delete released SM context: %v", err)
 			details := smContextStoreProblem(c)
+			// TS 29.502 Table 6.1.3.3.4.3.2-2 NOTE 1: common Release errors
+			// use ProblemDetails as defined by TS 29.500 5.2.7.
 			c.Header("Content-Type", "application/problem+json")
 			c.JSON(http.StatusInternalServerError, models.ProblemDetails{
 				Status: details.Status, Cause: details.Cause,

@@ -6,8 +6,9 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 )
 
-// Private PFCP IE shared with the paired UPF. Generation zero in an
-// Association Setup Response advertises version 1 of the extension.
+// TS 29.244 5.9: vendor-specific IEs can carry extensions such as the local
+// ownership generation. An Association Setup Response with generation zero
+// advertises version 1 of this extension.
 const takeoverGenerationIE = 0x8001
 
 func newTakeoverGenerationIE(enterprise uint16, generation int64) *ie.IE {

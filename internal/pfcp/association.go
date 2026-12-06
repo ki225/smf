@@ -327,6 +327,7 @@ func (s *PfcpServer) associationSetIEs() []*ie.IE {
 	setIE := ie.NewSMFSetID(setID)
 	setIE.Payload = append([]byte{0}, setIE.Payload...)
 	setIE.SetLength()
+	// TS 29.244 5.22.3 (1): each SMF advertises MPAS and the common SMF Set ID.
 	return []*ie.IE{ie.NewCPFunctionFeatures(1 << 5), setIE}
 }
 

@@ -21,6 +21,8 @@ import (
 
 var ErrSMContextOwnershipLost = errors.New("SM context owner, generation, or operation no longer matches")
 
+// TS 23.501 Annex C: concurrent access to stored NF context is implementation-specific.
+// A generation and operation reservation are used here to serialize mutations.
 type smContextOwnership struct {
 	ownerID    string
 	generation int64

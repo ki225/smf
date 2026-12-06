@@ -332,6 +332,8 @@ func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pen
 func (p *Processor) beginTakeoverSend(store *mongoSMContextStore, sm *smf_context.SMContext, reportKey string) error {
 	filter := p.sessionOwnership(sm).filter(sm.Ref)
 	filter["takeoverPhase"] = bson.M{"$in": bson.A{takeoverPrepared, takeoverSending}}
+	// Persist the sending phase before changing N4 so recovery can reconcile
+	// an interrupted transfer. This phase is local to the SMF implementation.
 	fields := bson.M{"takeoverPhase": takeoverSending}
 	if p.takeoverEnterpriseID != 0 {
 		fields["takeoverEnterpriseId"] = p.takeoverEnterpriseID
@@ -358,6 +360,8 @@ func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendin
 		return 0, false, err
 	}
 	defer finish()
+	// TS 23.527 4.2: the Recovery Time Stamp is used for UPF restart detection.
+	// Require the snapshot's original UPF epoch for takeover.
 	if !upf.RecoveryTimeStamp().Equal(snapshot.Recovery.RecoveryTime) {
 		return 0, false, errors.New("UPF restarted since the snapshot was taken")
 	}
@@ -376,6 +380,8 @@ func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendin
 	if addr.To4() == nil {
 		ipv6 = addr
 	}
+	// TS 29.244 5.22.3 (3)-(4): the new SMF identifies itself and can replace
+	// the CP F-SEID with a Session Modification addressed to the original UP F-SEID.
 	ies := []*ie.IE{nodeID, ie.NewFSEID(session.LocalSEID, addr.To4(), ipv6)}
 	if p.takeoverEnterpriseID != 0 {
 		ies = append(ies, newTakeoverGenerationIE(p.takeoverEnterpriseID, sm.OwnershipGeneration))
