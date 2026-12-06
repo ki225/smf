@@ -90,6 +90,8 @@ func (i *Info) validate() (bool, error) {
 }
 
 // Configuration accepts nfSetId for compatibility while SM context takeover is unavailable.
+// TS 29.500 6.12.1-6.12.2: an NF Set binding assumes a reselected producer can
+// access the resource context. Keep the binding disabled until takeover is available.
 type Configuration struct {
 	ReadIdleTimeout      *time.Duration       `yaml:"readIdleTimeout,omitempty" valid:"optional"`
 	PingTimeout          *time.Duration       `yaml:"pingTimeout,omitempty" valid:"optional"`
