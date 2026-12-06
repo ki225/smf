@@ -156,6 +156,7 @@ type SMContext struct {
 	CommunicationClientApiPrefix string
 
 	AMFProfile         models.Nrf_NFDisc_NFProfile
+	SelectedUDMProfile models.Nrf_NFDisc_NFProfile
 	SelectedPCFProfile models.Nrf_NFDisc_NFProfile
 	SelectedCHFProfile models.Nrf_NFDisc_NFProfile
 	SmStatusNotifyUri  string

@@ -54,7 +54,7 @@ type recoveryPCCRule struct {
 type recoverySessionState struct {
 	Pei, CommunicationPrefix, BSFBindingID, SDMSubscriptionID string
 	UnauthenticatedSupi, UeCmRegistered, SdmCounted           bool
-	AMF, PCF, CHF                                             models.Nrf_NFDisc_NFProfile
+	AMF, PCF, CHF, UDM                                        models.Nrf_NFDisc_NFProfile
 	DNNConfiguration                                          models.Udm_SDM_DnnConfiguration
 	UpSecurity                                                *models.UpSecurity
 	IntegrityUL, IntegrityDL                                  models.Smf_PDUSess_MaxIntegrityProtectedDataRate
@@ -162,7 +162,8 @@ func (sm *SMContext) recoverySnapshot() *SMContextRecoverySnapshot {
 		State: recoverySessionState{
 			Pei: sm.Pei, UnauthenticatedSupi: sm.UnauthenticatedSupi, UeCmRegistered: sm.UeCmRegistered,
 			SdmCounted: sm.SdmCounted, SDMSubscriptionID: subscriptionID, CommunicationPrefix: sm.CommunicationClientApiPrefix,
-			AMF: sm.AMFProfile, PCF: sm.SelectedPCFProfile, CHF: sm.SelectedCHFProfile, BSFBindingID: sm.BSFBindingID,
+			AMF: sm.AMFProfile, PCF: sm.SelectedPCFProfile, CHF: sm.SelectedCHFProfile, UDM: sm.SelectedUDMProfile,
+			BSFBindingID:     sm.BSFBindingID,
 			DNNConfiguration: sm.DnnConfiguration, UpSecurity: sm.UpSecurity,
 			IntegrityUL: sm.MaximumDataRatePerUEForUserPlaneIntegrityProtectionForUpLink,
 			IntegrityDL: sm.MaximumDataRatePerUEForUserPlaneIntegrityProtectionForDownLink,
@@ -279,6 +280,7 @@ func restoreRecoveryState(sm *SMContext, upf *UPF, data *SMContextRecoverySnapsh
 	sm.Pei, sm.UnauthenticatedSupi, sm.UeCmRegistered = saved.Pei, saved.UnauthenticatedSupi, saved.UeCmRegistered
 	sm.CommunicationClientApiPrefix, sm.BSFBindingID = saved.CommunicationPrefix, saved.BSFBindingID
 	sm.AMFProfile, sm.SelectedPCFProfile, sm.SelectedCHFProfile = saved.AMF, saved.PCF, saved.CHF
+	sm.SelectedUDMProfile = saved.UDM
 	sm.DnnConfiguration, sm.UpSecurity = saved.DNNConfiguration, saved.UpSecurity
 	sm.MaximumDataRatePerUEForUserPlaneIntegrityProtectionForUpLink = saved.IntegrityUL
 	sm.MaximumDataRatePerUEForUserPlaneIntegrityProtectionForDownLink = saved.IntegrityDL

@@ -159,6 +159,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	} else {
 		smContext.Log.Infoln("Send NF Discovery Serving UDM Successfully")
 	}
+	smContext.SelectedUDMProfile = smf_context.GetSelf().UDMProfile
 
 	smPlmnID := createData.Guami.PlmnId
 
