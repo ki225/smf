@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,6 +94,7 @@ type Configuration struct {
 	PingTimeout          *time.Duration       `yaml:"pingTimeout,omitempty" valid:"optional"`
 	IdleTimeout          *time.Duration       `yaml:"idleTimeout,omitempty" valid:"optional"`
 	SmfName              string               `yaml:"smfName" valid:"type(string),required"`
+	NfSetId              string               `yaml:"nfSetId,omitempty" valid:"optional"`
 	NfInstanceId         string               `yaml:"nfInstanceId,omitempty" valid:"optional,uuidv4"`
 	Sbi                  *Sbi                 `yaml:"sbi" valid:"required"`
 	Metrics              *Metrics             `yaml:"metrics,omitempty" valid:"optional"`
@@ -153,7 +155,14 @@ type Logger struct {
 	ReportCaller bool   `yaml:"reportCaller" valid:"type(bool)"`
 }
 
+// TS 23.003 禮28.12 defines the SMF Set ID for a PLMN or SNPN.
+var smfSetIDPattern = regexp.MustCompile(`^set[a-z0-9-]*[a-z0-9]\.smfset\.5gc\.(nid[0-9a-f]{11}\.)?mnc[0-9]{3}\.mcc[0-9]{3}$`)
+
 func (c *Configuration) validate() (bool, error) {
+	c.NfSetId = strings.ToLower(c.NfSetId)
+	if c.NfSetId != "" && !smfSetIDPattern.MatchString(c.NfSetId) {
+		return false, fmt.Errorf("invalid SMF nfSetId %q", c.NfSetId)
+	}
 	if c.NfInstanceId == "" {
 		c.NfInstanceId = uuid.New().String()
 	}

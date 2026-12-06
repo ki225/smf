@@ -236,6 +236,9 @@ func (s *nnrfService) buildNfProfile(smfContext *smf_context.SMFContext) (
 		SmfInfo:      smfProfile.SMFInfo,
 		SNssais:      sNssais,
 	}
+	if smfProfile.NfSetID != "" {
+		profile.NfSetIdList = []string{smfProfile.NfSetID}
+	}
 	addr := serviceuri.NewAddressing(smfContext.RegisterIPv4)
 	profile.Fqdn = addr.FQDN
 	profile.Ipv4Addresses = addr.IPv4Addresses

@@ -391,6 +391,9 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		}
 	}
 	c.Header("Location", location)
+	if setID := smf_context.GetSelf().NfProfile.NfSetID; setID != "" && p.smContextStore != nil {
+		c.Header("3gpp-Sbi-Binding", "bl=nf-set; nfset="+setID)
+	}
 	c.JSON(http.StatusCreated, response)
 }
 

@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
@@ -82,6 +83,36 @@ func nfProfileJSON(timer int32, customInfo map[string]any) map[string]any {
 
 func problemJSON(status int, cause string) map[string]any {
 	return map[string]any{"status": status, "cause": cause}
+}
+
+func TestRegisterSMFSet(t *testing.T) {
+	const setID = "setha.smfset.5gc.mnc093.mcc208"
+	cfg := newTestSmfConfig()
+	cfg.Configuration.NfSetId = setID
+	consumer := newTestConsumer(t, cfg)
+	openapi.InterceptInnerHttp2Client(t, false)
+	t.Cleanup(gock.OffAll)
+
+	for _, instanceID := range []string{testNfId, uuid.NewString()} {
+		consumer.Context().NfInstanceID = instanceID
+		got := make(chan models.Nrf_NFMgmt_NFProfile, 1)
+		gock.New(testNrfUri).Put("/nnrf-nfm/v1/nf-instances/" + instanceID).
+			AddMatcher(func(req *http.Request, _ *gock.Request) (bool, error) {
+				var profile models.Nrf_NFMgmt_NFProfile
+				if err := json.NewDecoder(req.Body).Decode(&profile); err != nil {
+					return false, err
+				}
+				got <- profile
+				return true, nil
+			}).
+			Reply(http.StatusCreated).JSON(nfProfileJSON(15, nil))
+
+		require.NoError(t, consumer.RegisterNFInstance(testCtx(t), false))
+		require.True(t, gock.IsDone())
+		profile := <-got
+		require.Equal(t, instanceID, profile.NfInstanceId)
+		require.Equal(t, []string{setID}, profile.NfSetIdList)
+	}
 }
 
 func TestSendSearchNFInstances(t *testing.T) {
