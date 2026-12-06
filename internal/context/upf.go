@@ -23,7 +23,7 @@ import (
 var upfPool sync.Map
 
 type UPTunnel struct {
-	PathIDGenerator *idgenerator.IDGenerator
+	PathIDGenerator sessionIDAllocator
 	DataPathPool    DataPathPool
 	ANInformation   struct {
 		IPAddress net.IP
@@ -101,11 +101,11 @@ type UPF struct {
 	qerPool sync.Map
 	urrPool sync.Map
 
-	pdrIDGenerator *idgenerator.IDGenerator
-	farIDGenerator *idgenerator.IDGenerator
-	barIDGenerator *idgenerator.IDGenerator
-	urrIDGenerator *idgenerator.IDGenerator
-	qerIDGenerator *idgenerator.IDGenerator
+	pdrIDGenerator *recoverableIDs
+	farIDGenerator *recoverableIDs
+	barIDGenerator *recoverableIDs
+	urrIDGenerator *recoverableIDs
+	qerIDGenerator *recoverableIDs
 }
 
 // SetUPFunctionFeatures replaces the feature list advertised by the UPF.
@@ -651,11 +651,11 @@ func NewUPF(nodeID *pfcptype.NodeID, ifaces []*factory.InterfaceUpfInfoItem) (up
 	upf.associationState = AssociationDown
 
 	upf.NodeID = *nodeID
-	upf.pdrIDGenerator = idgenerator.NewGenerator(1, math.MaxUint16)
-	upf.farIDGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
-	upf.barIDGenerator = idgenerator.NewGenerator(1, math.MaxUint8)
-	upf.qerIDGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
-	upf.urrIDGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
+	upf.pdrIDGenerator = newRecoverableIDs(1, math.MaxUint16)
+	upf.farIDGenerator = newRecoverableIDs(1, math.MaxUint32)
+	upf.barIDGenerator = newRecoverableIDs(1, math.MaxUint8)
+	upf.qerIDGenerator = newRecoverableIDs(1, math.MaxUint32)
+	upf.urrIDGenerator = newRecoverableIDs(1, math.MaxUint32)
 
 	upf.N3Interfaces = make([]*UPFInterfaceInfo, 0)
 	upf.N9Interfaces = make([]*UPFInterfaceInfo, 0)
@@ -1047,6 +1047,11 @@ func (upf *UPF) RemoveURR(urr *URR) (err error) {
 		return
 	}
 
+	// A restored URR belongs to its PFCP session. A different local session
+	// can already have the same URR ID in the UPF's allocator.
+	if urr.recovered {
+		return nil
+	}
 	upf.urrIDGenerator.FreeID(int64(urr.URRID))
 	upf.urrPool.Delete(urr.URRID)
 	return

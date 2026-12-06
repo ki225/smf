@@ -122,6 +122,7 @@ func (p *Processor) createSMContextSnapshot(sm *smf_context.SMContext) error {
 	_, err = store.collection.InsertOne(context.Background(), smContextDocument{
 		Ref: strings.TrimPrefix(sm.Ref, "urn:uuid:"), Version: smContextSchemaVersion,
 		Payload: payload, OwnerID: p.sessionOwnerID, Generation: sm.OwnershipGeneration, Operation: sm.OwnershipOperation,
+		TakeoverSet: p.takeoverSet,
 	})
 	return err
 }

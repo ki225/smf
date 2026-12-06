@@ -34,6 +34,7 @@ type SMContextSnapshot struct {
 	LocalSplitULTEID  uint32
 	LocalSplitDLTEID  uint32
 	PFCPSessions      map[string]PFCPSessionSnapshot
+	Recovery          *SMContextRecoverySnapshot `json:",omitempty"`
 }
 
 type PFCPSessionSnapshot struct {
@@ -101,5 +102,13 @@ func (sm *SMContext) Snapshot() SMContextSnapshot {
 		}
 		record.PFCPSessions[key] = entry
 	}
+	return record
+}
+
+// SnapshotForRecovery includes the live single-UPF datapath when it can be
+// restored. The caller serializes it while holding SMLock.
+func (sm *SMContext) SnapshotForRecovery() SMContextSnapshot {
+	record := sm.Snapshot()
+	record.Recovery = sm.recoverySnapshot()
 	return record
 }

@@ -141,17 +141,23 @@ func (s *nudmService) UeCmRegistration(smCtx *smf_context.SMContext) (
 	}
 }
 
-func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.ProblemDetails, error) {
-	smfContext := s.consumer.Context()
+func (s *nudmService) udmForSession(smCtx *smf_context.SMContext) *models.Nrf_NFDisc_NFProfile {
+	if smCtx.SelectedUDMProfile.NfInstanceId != "" {
+		return &smCtx.SelectedUDMProfile
+	}
+	return &s.consumer.Context().UDMProfile
+}
 
-	uecmUri := util.SearchNFServiceUri(&smfContext.UDMProfile, models.Nrf_NFMgmt_ServiceName_NUDM_UECM)
+func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.ProblemDetails, error) {
+	udm := s.udmForSession(smCtx)
+	uecmUri := util.SearchNFServiceUri(udm, models.Nrf_NFMgmt_ServiceName_NUDM_UECM)
 	if uecmUri == "" {
 		return nil, errors.Errorf("SMF can not select an UDM by NRF: SearchNFServiceUri failed")
 	}
 	client := s.getUEContextManagementClient(uecmUri)
 
 	ctx, pd, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
-		models.Nrf_NFMgmt_ServiceName_NUDM_UECM, models.Nrf_NFMgmt_NFType_UDM, smfContext.UDMProfile.NfInstanceId)
+		models.Nrf_NFMgmt_ServiceName_NUDM_UECM, models.Nrf_NFMgmt_NFType_UDM, udm.NfInstanceId)
 	if err != nil {
 		return pd, err
 	}
@@ -267,16 +273,16 @@ func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 func (s *nudmService) UnSubscribeContext(parent context.Context, smCtx *smf_context.SMContext) (
 	*models.ProblemDetails, error,
 ) {
+	udm := s.udmForSession(smCtx)
 	tokenCtx, _, err := s.consumer.Context().GetTokenCtxForNFInstance(
-		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFType_UDM,
-		s.consumer.Context().UDMProfile.NfInstanceId)
+		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFType_UDM, udm.NfInstanceId)
 	if err != nil {
 		return nil, err
 	}
 
 	if s.consumer.Context().Ues.IsLastPduSession(smCtx.Supi) {
 		var client *SDM.APIClient
-		udmURI := util.SearchNFServiceUri(&s.consumer.Context().UDMProfile, models.Nrf_NFMgmt_ServiceName_NUDM_SDM)
+		udmURI := util.SearchNFServiceUri(udm, models.Nrf_NFMgmt_ServiceName_NUDM_SDM)
 		client = s.getSubscribeDataManagementClient(udmURI)
 
 		if client == nil {

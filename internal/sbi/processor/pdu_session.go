@@ -159,6 +159,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	} else {
 		smContext.Log.Infoln("Send NF Discovery Serving UDM Successfully")
 	}
+	smContext.SelectedUDMProfile = smf_context.GetSelf().UDMProfile
 
 	smPlmnID := createData.Guami.PlmnId
 
@@ -406,29 +407,17 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	var n2Buf []byte
 	var err error
 
-	smContext := smf_context.GetSMContextByRef(smContextRef)
+	smContext, takeoverErr := p.lookupOrTakeoverSMContext(smContextRef)
+
+	if smContext == nil {
+		problem := takeoverLookupProblem(c, smContextRef, takeoverErr)
+		renderSMContextUpdateReservationError(c, body.JsonData, models.Smf_PDUSess_UpCnxState_DEACTIVATED, problem)
+		return
+	}
 
 	upi := smf_context.GetUserPlaneInformation()
 	upi.Mu.RLock()
 	defer upi.Mu.RUnlock()
-
-	if smContext == nil {
-		logger.PduSessLog.Warnf("SMContext[%s] is not found", smContextRef)
-
-		updateSmContextError := models.UpdateSmContextResponse400{
-			JsonData: &models.Smf_PDUSess_SmContextUpdateError{
-				UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
-				Error: &models.Smf_PDUSess_ExtProblemDetails{
-					Type:   "Resource Not Found",
-					Title:  "SMContext Ref is not found",
-					Status: http.StatusNotFound,
-				},
-			},
-		}
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, updateSmContextError.JsonData.Error.Title)
-		c.JSON(http.StatusNotFound, updateSmContextError)
-		return
-	}
 
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
@@ -1499,23 +1488,12 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 	smContextRef string,
 ) {
 	logger.PduSessLog.Infoln("In HandlePDUSessionSMContextRelease")
-	smContext := smf_context.GetSMContextByRef(smContextRef)
+	smContext, takeoverErr := p.lookupOrTakeoverSMContext(smContextRef)
 
 	if smContext == nil {
-		logger.PduSessLog.Warnf("SMContext[%s] is not found", smContextRef)
-
-		updateSmContextError := &models.UpdateSmContextResponse400{
-			JsonData: &models.Smf_PDUSess_SmContextUpdateError{
-				UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
-				Error: &models.Smf_PDUSess_ExtProblemDetails{
-					Type:   "Resource Not Found",
-					Title:  "SMContext Ref is not found",
-					Status: http.StatusNotFound,
-				},
-			},
-		}
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, updateSmContextError.JsonData.Error.Title)
-		c.JSON(http.StatusNotFound, updateSmContextError)
+		problem := takeoverLookupProblem(c, smContextRef, takeoverErr)
+		c.Header("Content-Type", "application/problem+json")
+		c.JSON(int(problem.Status), models.ProblemDetails{Status: problem.Status, Cause: problem.Cause, Detail: problem.Detail})
 		return
 	}
 

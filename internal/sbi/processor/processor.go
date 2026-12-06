@@ -20,8 +20,12 @@ type ProcessorSmf interface {
 
 type Processor struct {
 	ProcessorSmf
-	smContextStore smContextStore
-	sessionOwnerID string
+	smContextStore         smContextStore
+	sessionOwnerID         string
+	takeoverSet            string
+	takeoverLocks          [64]sync.Mutex
+	pendingTakeovers       sync.Map // map[SMContext.Ref]*pendingSMContextTakeover
+	pendingTakeoverReports sync.Map // local SEID -> takeoverReportPeer
 
 	// Pending work is in memory in this stage; each entry is guarded by SMLock.
 	chargingWork     sync.Map // map[SMContext.Ref]*chargingWork

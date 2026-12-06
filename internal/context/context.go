@@ -256,7 +256,7 @@ func InitSmfContext(config *factory.Config) error {
 
 	smfContext.Locality = configuration.Locality
 
-	TeidGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
+	TeidGenerator = newRecoverableIDs(1, math.MaxUint32)
 
 	smfContext.Ues = InitSmfUeData()
 
