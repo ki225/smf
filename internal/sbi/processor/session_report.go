@@ -66,6 +66,8 @@ func (p *Processor) handleLocalSessionReport(
 				remote, localSEID)
 			return ie.CauseNoEstablishedPFCPAssociation, 0, nil
 		}
+		// TS 29.244 7.2.2.4.2: an unknown session gets a zero header SEID
+		// with the Session context not found cause.
 		logger.PfcpLog.Errorf("PFCP Session SEID[%d] not found", localSEID)
 		return ie.CauseSessionContextNotFound, 0, nil
 	}
