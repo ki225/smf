@@ -111,3 +111,55 @@ func TestMongoRejectedTakeoverReleasesReservation(t *testing.T) {
 		})
 	}
 }
+
+func TestMongoInterruptedTakeoverClaims(t *testing.T) {
+	const set, enterprise = "test.smfset.example.org", uint16(32473)
+	for _, tc := range []struct {
+		name     string
+		phase    string
+		priorPEN uint16
+		nextPEN  uint16
+		allowed  bool
+	}{
+		{"crash before send", takeoverPrepared, 0, 0, true},
+		{"crash after possible fenced send", takeoverSending, enterprise, enterprise, true},
+		{"inherited possible send", takeoverPrepared, enterprise, enterprise, true},
+		{"legacy send cannot be fenced", takeoverSending, 0, enterprise, false},
+		{"unknown fence", takeoverSending, enterprise, enterprise + 1, false},
+		{"ordinary SBI operation", "", 0, enterprise, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Processor{takeoverSet: set, takeoverEnterpriseID: tc.priorPEN}
+			c := &Processor{takeoverSet: set, takeoverEnterpriseID: tc.nextPEN}
+			connectOwnershipTestStore(t, b)
+			connectOwnershipTestStore(t, c)
+			store := b.smContextStore.(*mongoSMContextStore)
+			doc := smContextDocument{Ref: uuid.NewString(), Version: smContextSchemaVersion,
+				OwnerID: b.sessionOwnerID, Generation: 2, Operation: uuid.NewString(), TakeoverSet: set,
+				Payload: []byte("snapshot"), TakeoverPhase: tc.phase, TakeoverEnterpriseID: tc.priorPEN}
+			_, err := store.collection.InsertOne(t.Context(), doc)
+			require.NoError(t, err)
+			t.Cleanup(func() { deleteMongoTestSMContext(t, b, doc.Ref) })
+			work := &pendingSMContextTakeover{
+				previous: doc,
+				sm:       &smf_context.SMContext{Ref: doc.Ref, OwnershipGeneration: 3, OwnershipOperation: uuid.NewString()},
+			}
+			err = c.claimSMContextTakeover(store, work)
+			if !tc.allowed {
+				require.ErrorIs(t, err, ErrSMContextOwnershipLost)
+				return
+			}
+			require.NoError(t, err)
+			old := &smf_context.SMContext{Ref: doc.Ref, OwnershipGeneration: 2, OwnershipOperation: doc.Operation}
+			require.ErrorIs(t, b.beginTakeoverSend(store, old), ErrSMContextOwnershipLost)
+			require.NoError(t, c.beginTakeoverSend(store, work.sm))
+			require.NoError(t, c.claimSMContextTakeover(store, work))
+			var persisted smContextDocument
+			require.NoError(t, store.collection.FindOne(t.Context(), bson.M{"_id": doc.Ref}).Decode(&persisted))
+			require.Equal(t, c.sessionOwnerID, persisted.OwnerID)
+			require.Equal(t, int64(3), persisted.Generation)
+			require.Equal(t, takeoverSending, persisted.TakeoverPhase)
+			require.Equal(t, tc.nextPEN, persisted.TakeoverEnterpriseID)
+		})
+	}
+}

@@ -395,7 +395,9 @@ type PFCP struct {
 	ExternalAddr string `yaml:"externalAddr,omitempty" valid:"host,required"`
 	NodeID       string `yaml:"nodeID,omitempty" valid:"host,required"`
 	// SMFSetID enables N4 takeover between members using a shared context store.
-	SMFSetID                      string `yaml:"smfSetId,omitempty" valid:"optional"`
+	SMFSetID string `yaml:"smfSetId,omitempty" valid:"optional"`
+	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
+	TakeoverEnterpriseID          uint16 `yaml:"takeoverEnterpriseId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
 	AssociationReleaseWorkerCount uint16 `yaml:"associationReleaseWorkerCount,omitempty" valid:"optional"`
 	// interval at which PFCP Association Setup error messages are output.
@@ -447,6 +449,9 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.TakeoverEnterpriseID == 10415 || (p.TakeoverEnterpriseID != 0 && p.SMFSetID == "") {
+		return false, fmt.Errorf("pfcp.takeoverEnterpriseId requires a non-3GPP enterprise ID and pfcp.smfSetId")
+	}
 	if p.SMFSetID != "" && (!govalidator.IsDNSName(p.SMFSetID) ||
 		!strings.Contains(p.SMFSetID, ".") || strings.HasSuffix(p.SMFSetID, ".") ||
 		net.ParseIP(p.SMFSetID) != nil || len(p.SMFSetID) > 253) {

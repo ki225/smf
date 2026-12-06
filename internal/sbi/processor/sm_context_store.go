@@ -50,11 +50,13 @@ type smContextDocument struct {
 	Ref     string `bson:"_id"`
 	Version int    `bson:"version"`
 	// JSON preserves the full unsigned PFCP SEID range without BSON int64 conversion.
-	Payload     []byte `bson:"payload"`
-	OwnerID     string `bson:"ownerId,omitempty"`
-	Generation  int64  `bson:"generation,omitempty"`
-	Operation   string `bson:"operation,omitempty"`
-	TakeoverSet string `bson:"takeoverSet,omitempty"`
+	Payload              []byte `bson:"payload"`
+	OwnerID              string `bson:"ownerId,omitempty"`
+	Generation           int64  `bson:"generation,omitempty"`
+	Operation            string `bson:"operation,omitempty"`
+	TakeoverSet          string `bson:"takeoverSet,omitempty"`
+	TakeoverPhase        string `bson:"takeoverPhase,omitempty"`
+	TakeoverEnterpriseID uint16 `bson:"takeoverEnterpriseId,omitempty"`
 }
 
 // ConnectSMContextStore is called before the SMF starts serving requests.
