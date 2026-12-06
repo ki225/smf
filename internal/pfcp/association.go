@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/wmnsk/go-pfcp/ie"
@@ -39,9 +40,9 @@ func (s *PfcpServer) handleAssociationSetupRequest(
 ) (*message.AssociationSetupResponse, func()) {
 	responseIEs := []*ie.IE{
 		ie.NewCause(ie.CauseMandatoryIEMissing),
-		ie.NewCPFunctionFeatures(0),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
 	}
+	responseIEs = append(responseIEs, s.associationSetIEs()...)
 	if localNodeID := s.localNodeIDIE(); localNodeID != nil {
 		responseIEs = append([]*ie.IE{localNodeID}, responseIEs...)
 	}
@@ -233,12 +234,12 @@ func (s *PfcpServer) SendAssociationSetupRequest(
 	if err := validateAssociationDestination(s, addr); err != nil {
 		return nil, err
 	}
-	request := message.NewAssociationSetupRequest(
-		0, // TxTransaction assigns the final 24-bit sequence number.
+	ies := []*ie.IE{
 		s.localNodeIDIE(),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
-		ie.NewCPFunctionFeatures(0),
-	)
+	}
+	ies = append(ies, s.associationSetIEs()...)
+	request := message.NewAssociationSetupRequest(0, ies...) // TxTransaction assigns the sequence.
 	received, err := s.sendRequest(ctx, request, addr)
 	if err != nil {
 		return nil, fmt.Errorf("PFCP Association Setup Request to %v: %w", addr, err)
@@ -313,6 +314,20 @@ func (s *PfcpServer) localNodeIDIE() *ie.IE {
 		return nil
 	}
 	return ie.NewNodeIDHeuristic(nodeID)
+}
+
+func (s *PfcpServer) associationSetIEs() []*ie.IE {
+	if s == nil || s.smfIface == nil || s.Config() == nil ||
+		s.Config().Configuration == nil || s.Config().Configuration.PFCP == nil ||
+		s.Config().Configuration.PFCP.SMFSetID == "" {
+		return []*ie.IE{ie.NewCPFunctionFeatures(0)}
+	}
+	setID := strings.ToLower(s.Config().Configuration.PFCP.SMFSetID)
+	// TS 29.244 §8.2.131 places a spare octet before the DNS labels.
+	setIE := ie.NewSMFSetID(setID)
+	setIE.Payload = append([]byte{0}, setIE.Payload...)
+	setIE.SetLength()
+	return []*ie.IE{ie.NewCPFunctionFeatures(1 << 5), setIE}
 }
 
 func nodeIDFromIE(nodeIDIE *ie.IE) (pfcptype.NodeID, error) {

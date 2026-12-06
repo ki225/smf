@@ -28,6 +28,17 @@ func (p *Processor) HandleSessionReportRequest(
 	localSEID := request.SEID()
 	smContext := smf_context.GetSMContextBySEID(localSEID)
 	if smContext == nil {
+		if value, pending := p.pendingTakeoverReports.Load(localSEID); pending {
+			peer := value.(takeoverReportPeer)
+			if remote != nil && peer.IP.Equal(remote.IP) {
+				// The UPF may already have applied the transfer before its response
+				// arrives. A context-not-found response could remove that session.
+				return ie.CauseSystemFailure, peer.RemoteSEID
+			}
+		}
+		smContext = smf_context.GetSMContextBySEID(localSEID)
+	}
+	if smContext == nil {
 		// TS 29.244 5.8.3: a report from a UPF without an established PFCP
 		// association is rejected with "No established PFCP Association".
 		// Another source keeps "Session context not found": it may be an
@@ -59,6 +70,9 @@ func (p *Processor) HandleSessionReportRequest(
 	remoteSEID = pfcpContext.RemoteSEID
 	if err := p.beginSessionOperation(smContext); err != nil {
 		if errors.Is(err, ErrSMContextOwnershipLost) {
+			if p.takeoverSet != "" && remote != nil && upfAddress.Equal(remote.IP) && remoteSEID != 0 {
+				return ie.CauseRequestRejected, remoteSEID
+			}
 			return ie.CauseSessionContextNotFound, 0
 		}
 		smContext.Log.Warnf("Reserve PFCP report operation: %v", err)

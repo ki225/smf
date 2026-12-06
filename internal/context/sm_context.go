@@ -98,7 +98,7 @@ type UsageReport struct {
 	ReportTpye models.Chf_ConvCharging_TriggerType
 }
 
-var TeidGenerator *idgenerator.IDGenerator
+var TeidGenerator sessionIDAllocator
 
 type SMContext struct {
 	*models.Smf_PDUSess_SmContextCreateData
@@ -192,9 +192,9 @@ type SMContext struct {
 
 	// QoS
 	defRuleID               uint8
-	QoSRuleIDGenerator      *idgenerator.IDGenerator
-	PacketFilterIDGenerator *idgenerator.IDGenerator
-	QFIGenerator            *idgenerator.IDGenerator
+	QoSRuleIDGenerator      sessionIDAllocator
+	PacketFilterIDGenerator sessionIDAllocator
+	QFIGenerator            sessionIDAllocator
 	PCCRuleIDToQoSRuleID    map[string]uint8
 	qosDataToQFI            map[string]uint8
 	PacketFilterIDToNASPFID map[string]uint8
@@ -205,7 +205,7 @@ type SMContext struct {
 	failedQosFlows []failedQosFlow
 
 	// URR
-	UrrIDGenerator     *idgenerator.IDGenerator
+	UrrIDGenerator     sessionIDAllocator
 	UrrIdMap           map[UrrType]uint32
 	UrrTable           map[string]map[uint32]*UrrEntry
 	UrrTableMutex      sync.RWMutex
@@ -296,11 +296,30 @@ func ResolveRef(id string, pduSessID int32) (string, error) {
 }
 
 func NewSMContext(id string, pduSessID int32) *SMContext {
-	smContext := new(SMContext)
-	// Create Ref and identifier
-	smContext.Ref = uuid.New().URN()
+	smContext := newSMContext(id, pduSessID, uuid.New().URN())
+	var allocated []*uint32
+	for _, teid := range []*uint32{&smContext.LocalDLTeid, &smContext.LocalULTeid,
+		&smContext.LocalULTeidForSplitPDUSession, &smContext.LocalDLTeidForSplitPDUSession} {
+		value, err := GenerateTEID()
+		if err != nil {
+			for _, previous := range allocated {
+				ReleaseTEID(*previous)
+			}
+			return nil
+		}
+		*teid = value
+		allocated = append(allocated, teid)
+	}
+	recoveryPublishMu.Lock()
+	defer recoveryPublishMu.Unlock()
 	smContextPool.Store(smContext.Ref, smContext)
 	canonicalRef.Store(canonicalName(id, pduSessID), smContext.Ref)
+	return smContext
+}
+
+func newSMContext(id string, pduSessID int32, ref string) *SMContext {
+	smContext := new(SMContext)
+	smContext.Ref = ref
 
 	smContext.Log = logger.PduSessLog.WithFields(logrus.Fields{
 		logger.FieldSupi:         id,
@@ -364,29 +383,6 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
 			smContext.RequestedUnit = 1000
 		}
 	}
-
-	var err error
-	smContext.LocalDLTeid, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalULTeid, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalULTeidForSplitPDUSession, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalDLTeidForSplitPDUSession, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.NrdcIndicator = false
 
 	return smContext
 }

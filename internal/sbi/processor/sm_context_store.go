@@ -50,10 +50,11 @@ type smContextDocument struct {
 	Ref     string `bson:"_id"`
 	Version int    `bson:"version"`
 	// JSON preserves the full unsigned PFCP SEID range without BSON int64 conversion.
-	Payload    []byte `bson:"payload"`
-	OwnerID    string `bson:"ownerId,omitempty"`
-	Generation int64  `bson:"generation,omitempty"`
-	Operation  string `bson:"operation,omitempty"`
+	Payload     []byte `bson:"payload"`
+	OwnerID     string `bson:"ownerId,omitempty"`
+	Generation  int64  `bson:"generation,omitempty"`
+	Operation   string `bson:"operation,omitempty"`
+	TakeoverSet string `bson:"takeoverSet,omitempty"`
 }
 
 // ConnectSMContextStore is called before the SMF starts serving requests.
@@ -109,6 +110,10 @@ func (s *mongoSMContextStore) load(ctx context.Context, ref string) (*smf_contex
 	if err != nil {
 		return nil, err
 	}
+	return doc.snapshot(id)
+}
+
+func (doc *smContextDocument) snapshot(id string) (*smf_context.SMContextSnapshot, error) {
 	if len(doc.Payload) == 0 {
 		return nil, ErrSMContextNotFound
 	}
@@ -143,6 +148,13 @@ func (p *Processor) saveSMContext(sm *smf_context.SMContext) error {
 	return p.saveSMContextWithContext(context.Background(), sm)
 }
 
+func (p *Processor) snapshotSMContext(sm *smf_context.SMContext) smf_context.SMContextSnapshot {
+	if p.takeoverSet != "" {
+		return sm.SnapshotForRecovery()
+	}
+	return sm.Snapshot()
+}
+
 func (p *Processor) saveSMContextWithContext(ctx context.Context, sm *smf_context.SMContext) error {
 	if p.smContextStore == nil {
 		return nil
@@ -151,7 +163,7 @@ func (p *Processor) saveSMContextWithContext(ctx context.Context, sm *smf_contex
 		return nil
 	}
 	sm.PersistenceAttempted = true
-	if err := p.smContextStore.save(ctx, sm.Snapshot(), p.sessionOwnership(sm)); err != nil {
+	if err := p.smContextStore.save(ctx, p.snapshotSMContext(sm), p.sessionOwnership(sm)); err != nil {
 		return err
 	}
 	p.snapshotRetries.Delete(sm)

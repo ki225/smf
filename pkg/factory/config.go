@@ -7,6 +7,7 @@ package factory
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -390,9 +391,11 @@ func (t *Tls) validate() (bool, error) {
 }
 
 type PFCP struct {
-	ListenAddr                    string `yaml:"listenAddr,omitempty" valid:"host,required"`
-	ExternalAddr                  string `yaml:"externalAddr,omitempty" valid:"host,required"`
-	NodeID                        string `yaml:"nodeID,omitempty" valid:"host,required"`
+	ListenAddr   string `yaml:"listenAddr,omitempty" valid:"host,required"`
+	ExternalAddr string `yaml:"externalAddr,omitempty" valid:"host,required"`
+	NodeID       string `yaml:"nodeID,omitempty" valid:"host,required"`
+	// SMFSetID enables N4 takeover between members using a shared context store.
+	SMFSetID                      string `yaml:"smfSetId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
 	AssociationReleaseWorkerCount uint16 `yaml:"associationReleaseWorkerCount,omitempty" valid:"optional"`
 	// interval at which PFCP Association Setup error messages are output.
@@ -444,6 +447,11 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.SMFSetID != "" && (!govalidator.IsDNSName(p.SMFSetID) ||
+		!strings.Contains(p.SMFSetID, ".") || strings.HasSuffix(p.SMFSetID, ".") ||
+		net.ParseIP(p.SMFSetID) != nil || len(p.SMFSetID) > 253) {
+		return false, fmt.Errorf("pfcp.smfSetId must be an SMF Set FQDN")
+	}
 	if p.DispatchWorkerCount > PfcpMaximumDispatchWorkers {
 		return false, fmt.Errorf("pfcp.dispatchWorkerCount must be between 1 and %d when set",
 			PfcpMaximumDispatchWorkers)
