@@ -407,12 +407,14 @@ type mobilitySnapshotStore struct {
 	writes    int
 }
 
-func (s *mobilitySnapshotStore) save(ctx context.Context, snapshot smf_context.SMContextSnapshot) error {
+func (s *mobilitySnapshotStore) save(
+	ctx context.Context, snapshot smf_context.SMContextSnapshot, ownership smContextOwnership,
+) error {
 	s.writes++
 	if s.failWrite {
 		return errors.New("MongoDB unavailable")
 	}
-	return s.recordingSMContextStore.save(ctx, snapshot)
+	return s.recordingSMContextStore.save(ctx, snapshot, ownership)
 }
 
 func TestModifyIndicationWriteFailureConfirmsSplitAndRetriesSnapshot(t *testing.T) {

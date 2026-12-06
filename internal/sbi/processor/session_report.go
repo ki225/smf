@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"errors"
 	"fmt"
 	"net"
 
@@ -56,6 +57,14 @@ func (p *Processor) HandleSessionReportRequest(
 		return ie.CauseNoEstablishedPFCPAssociation, 0
 	}
 	remoteSEID = pfcpContext.RemoteSEID
+	if err := p.beginSessionOperation(smContext); err != nil {
+		if errors.Is(err, ErrSMContextOwnershipLost) {
+			return ie.CauseSessionContextNotFound, 0
+		}
+		smContext.Log.Warnf("Reserve PFCP report operation: %v", err)
+		return ie.CauseSystemFailure, remoteSEID
+	}
+	defer p.endSessionOperation(smContext)
 
 	if request.ReportType == nil {
 		logger.PfcpLog.Error("PFCP Session Report Request is missing Report Type")

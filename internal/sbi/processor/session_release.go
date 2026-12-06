@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -126,18 +127,48 @@ func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(
 		p.chargingReleases.CompareAndDelete(smContext.Ref, work)
 		return
 	}
+	if err := p.beginSessionCleanup(smContext); err != nil {
+		if errors.Is(err, ErrSMContextOwnershipLost) {
+			p.chargingReleases.CompareAndDelete(smContext.Ref, work)
+			smf_context.RemoveSMContext(smContext.Ref)
+			return
+		}
+		work.removalScheduled = false
+		work.retryAt = time.Now().Add(smContextStoreTimeout)
+		smContext.Log.Warnf("Reserve SM context cleanup: %v", err)
+		return
+	}
+	defer p.endSessionOperation(smContext)
+	p.notifyBeforeSessionCleanup(work)
 	if err := p.deleteSMContextSnapshot(smContext); err != nil {
 		work.removalScheduled = false
 		work.retryAt = time.Now().Add(smContextStoreTimeout)
 		smContext.Log.Warnf("Retry deleting persisted SM context: %v", err)
 		return
 	}
+	if !smContext.PersistenceAttempted {
+		if err := p.removeSessionOwnershipTombstone(smContext); err != nil {
+			work.removalScheduled = false
+			work.retryAt = time.Now().Add(smContextStoreTimeout)
+			smContext.Log.Warnf("Remove SM context ownership record: %v", err)
+			return
+		}
+	}
 	defer p.chargingReleases.CompareAndDelete(smContext.Ref, work)
-	if work.sendNotification && len(smContext.SmStatusNotifyUri) != 0 {
+	if work.sendNotification && !work.notificationSent && smContext.SmStatusNotifyUri != "" {
 		p.SendReleaseNotification(smContext)
 	}
 
 	smf_context.RemoveSMContext(smContext.Ref)
+}
+
+// notifyBeforeSessionCleanup runs under the session lock and reservation.
+func (p *Processor) notifyBeforeSessionCleanup(work *chargingReleaseContinuation) {
+	if work.notifyBeforeCleanup && !work.notificationSent {
+		work.notifyBeforeCleanup = false
+		work.notificationSent = true
+		p.SendReleaseNotification(work.sm)
+	}
 }
 
 func (p *Processor) SendReleaseNotification(smContext *smf_context.SMContext) {
@@ -162,14 +193,16 @@ type chargingReleaseContinuation struct {
 	sm *smf_context.SMContext
 	// nfCleanupRequested allows PCF/UDM cleanup (N4 is gone);
 	// removalRequested also allows removing the SM context (UE/AMF are done).
-	nfCleanupRequested bool
-	nfCleanupDone      bool
-	removalRequested   bool
-	sendNotification   bool
-	removalScheduled   bool
-	pcfCleanupDone     bool
-	retryAt            time.Time
-	cleanupRetries     int
+	nfCleanupRequested  bool
+	nfCleanupDone       bool
+	removalRequested    bool
+	sendNotification    bool
+	notifyBeforeCleanup bool
+	notificationSent    bool
+	removalScheduled    bool
+	pcfCleanupDone      bool
+	retryAt             time.Time
+	cleanupRetries      int
 }
 
 func (p *Processor) rememberChargingRelease(sm *smf_context.SMContext) *chargingReleaseContinuation {
@@ -207,7 +240,11 @@ func (p *Processor) retryChargingRelease(ctx context.Context, sm *smf_context.SM
 		p.chargingReleases.CompareAndDelete(sm.Ref, work)
 		return
 	}
-	if work.removalScheduled || now.Before(work.retryAt) {
+	if work.removalScheduled {
+		return
+	}
+	p.notifyBeforeSessionCleanup(work)
+	if now.Before(work.retryAt) {
 		return
 	}
 	if work.nfCleanupDone && !work.removalRequested {

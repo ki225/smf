@@ -42,6 +42,7 @@ type eventExposureTarget struct {
 	dnn       string
 	snssai    *models.Snssai
 	ipAddress *models.IpAddr
+	release   func()
 }
 
 // CreateEventExposureSubscription creates a downstream subscription and stores its local deletion state.
@@ -59,6 +60,7 @@ func (p *Processor) CreateEventExposureSubscription(
 	if problem != nil {
 		return nil, problem
 	}
+	defer target.release()
 
 	downstreamRequest := buildNupfEventExposureRequest(p.Context().NfInstanceID, request, target)
 	downstreamID, err := p.Consumer().CreateNupfEventSubscription(ctx, target.apiRoot, downstreamRequest)
@@ -187,11 +189,23 @@ func (p *Processor) resolveEventExposureTarget(
 		return nil, eventExposureNotFoundProblem()
 	}
 
+	userPlaneInformation := p.Context().UserPlaneInformation
+	if userPlaneInformation == nil {
+		return nil, eventExposureNotFoundProblem()
+	}
+	// Take topology before the session lock, as SM Context Update does.
+	userPlaneInformation.Mu.RLock()
+	defer userPlaneInformation.Mu.RUnlock()
 	smContext.SMLock.Lock()
+	reserved := false
+	defer func() {
+		if !reserved {
+			smContext.SMLock.Unlock()
+		}
+	}()
 	if smContext.State() != smf_context.Active || smContext.PDUAddress == nil || smContext.SelectedUPF == nil ||
 		(request.Dnn != "" && (smContext.Dnn == "" || request.Dnn != smContext.Dnn)) ||
 		(request.Snssai != nil && !sessionSnssaiMatches(smContext.SNssai, request.Snssai)) {
-		smContext.SMLock.Unlock()
 		return nil, eventExposureNotFoundProblem()
 	}
 
@@ -200,22 +214,28 @@ func (p *Processor) resolveEventExposureTarget(
 		dnn:       smContext.Dnn,
 		snssai:    cloneSnssai(smContext.SNssai),
 		ipAddress: eventExposureIPAddress(smContext.PDUAddress),
+		apiRoot:   smContext.SelectedUPF.NupfEeApiRoot,
 	}
-	selectedUPF := smContext.SelectedUPF
-	smContext.SMLock.Unlock()
 	if target.ipAddress == nil {
 		return nil, eventExposureNotFoundProblem()
 	}
-
-	userPlaneInformation := p.Context().UserPlaneInformation
-	if userPlaneInformation == nil {
-		return nil, eventExposureNotFoundProblem()
-	}
-	userPlaneInformation.Mu.RLock()
-	target.apiRoot = selectedUPF.NupfEeApiRoot
-	userPlaneInformation.Mu.RUnlock()
 	if target.apiRoot == "" {
 		return nil, eventExposureServiceUnavailableProblem()
+	}
+	if err := p.beginSessionOperation(smContext); err != nil {
+		if errors.Is(err, ErrSMContextOwnershipLost) {
+			return nil, eventExposureNotFoundProblem()
+		}
+		smContext.Log.Warnf("Reserve session for Event Exposure: %v", err)
+		return nil, &EventExposureProblem{
+			Status:         http.StatusInternalServerError,
+			ProblemDetails: openapi.ProblemDetailsSystemFailure("Unable to reserve SM context operation"),
+		}
+	}
+	reserved = true
+	target.release = func() {
+		p.endSessionOperation(smContext)
+		smContext.SMLock.Unlock()
 	}
 	return target, nil
 }
