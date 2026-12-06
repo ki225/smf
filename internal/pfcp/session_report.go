@@ -43,8 +43,16 @@ func (s *PfcpServer) handleSessionReportRequest(
 		cause, remoteSEID = handler.HandleSessionReportRequest(request, remote)
 	}
 
-	return message.NewSessionReportResponse(
-		0, 0, remoteSEID, request.Sequence(), 0,
-		append([]*ie.IE{ie.NewCause(cause)}, responseIEs...)...,
-	)
+	ies := append([]*ie.IE{ie.NewCause(cause)}, responseIEs...)
+	if cause == ie.CauseRequestAccepted {
+		for _, responseIE := range responseIEs {
+			if responseIE != nil && responseIE.Type == ie.FSEID {
+				if nodeID := s.localNodeIDIE(); nodeID != nil {
+					ies = append(ies, nodeID)
+				}
+				break
+			}
+		}
+	}
+	return message.NewSessionReportResponse(0, 0, remoteSEID, request.Sequence(), 0, ies...)
 }

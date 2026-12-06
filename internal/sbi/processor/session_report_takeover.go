@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -24,6 +25,10 @@ func reportIdentityKey(upf string, ip net.IP, seid uint64) string {
 		return ""
 	}
 	return fmt.Sprintf("%s/%s/%016x", upf, address, seid)
+}
+
+func matchesCurrentReportIdentity(session smf_context.PFCPSessionSnapshot, upf string, keys []string) bool {
+	return session.RemoteSEID != 0 && slices.Contains(keys, reportIdentityKey(upf, session.CPAddress, session.LocalSEID))
 }
 
 func snapshotReportKeys(snapshot smf_context.SMContextSnapshot) []string {
@@ -45,8 +50,8 @@ func snapshotReportKeys(snapshot smf_context.SMContextSnapshot) []string {
 	return keys
 }
 
-// The address in the old CP F-SEID identifies a former SMF. Independently
-// authenticate the UDP peer as one configured and associated UPF.
+// Match the UDP source against a configured and associated UPF independently
+// of the SMF address carried in the old CP F-SEID.
 func associatedReportUPF(remote *net.UDPAddr) string {
 	if remote == nil {
 		return ""
@@ -118,11 +123,8 @@ func (p *Processor) handleReroutedSessionReport(
 	if len(keys) == 0 {
 		return ie.CauseMandatoryIEIncorrect, 0, []*ie.IE{ie.NewOffendingIE(ie.FSEID)}
 	}
-	if request.ReportType == nil {
-		return ie.CauseMandatoryIEMissing, 0, []*ie.IE{ie.NewOffendingIE(ie.ReportType)}
-	}
-	if _, err := request.ReportType.ReportType(); err != nil {
-		return ie.CauseMandatoryIEIncorrect, 0, []*ie.IE{ie.NewOffendingIE(ie.ReportType)}
+	if cause, ies := validateSessionReportIEs(request); cause != ie.CauseRequestAccepted {
+		return cause, 0, ies
 	}
 
 	store, ok := p.smContextStore.(*mongoSMContextStore)
@@ -145,21 +147,28 @@ func (p *Processor) handleReroutedSessionReport(
 	if !found || pfcp.RemoteSEID == 0 {
 		return ie.CauseSessionContextNotFound, 0, nil
 	}
-	if doc.OwnerID != "" && doc.OwnerID != p.sessionOwnerID && doc.Operation == "" {
-		live := bson.M{"_id": doc.OwnerID, "set": p.takeoverSet,
-			"$expr": bson.M{"$gte": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
-		err := store.takeoverOwners().FindOne(context.Background(), live).Err()
-		switch {
-		case err == nil:
-			return redirectSessionReport(pfcp, old.IPv4Address, old.IPv6Address)
-		case !errors.Is(err, mongo.ErrNoDocuments):
-			return ie.CauseSystemFailure, pfcp.RemoteSEID, nil
-		}
+	redirect, err := p.reportRedirect(store, doc, pfcp, old.IPv4Address, old.IPv6Address)
+	if err != nil {
+		return ie.CauseSystemFailure, pfcp.RemoteSEID, nil
+	}
+	if redirect != nil {
+		return ie.CauseRedirectionRequested, pfcp.RemoteSEID, []*ie.IE{redirect}
 	}
 
-	sm, err := p.lookupOrTakeoverSMContext(snapshot.Ref)
+	sm, err := p.lookupOrTakeoverSMContextForReport(snapshot.Ref, upf, keys)
 	if errors.Is(err, ErrSMContextNotFound) {
 		return ie.CauseSessionContextNotFound, 0, nil
+	}
+	if errors.Is(err, ErrSMContextOwnershipLost) || errors.Is(err, errTakeoverUnavailable) {
+		// Another SMF may have completed takeover after our initial lookup.
+		if current, lookupErr := store.findReportContext(p.takeoverSet, keys); lookupErr == nil {
+			if latest, decodeErr := current.snapshot(current.Ref); decodeErr == nil {
+				pfcp := latest.PFCPSessions[upf]
+				if redirect, _ := p.reportRedirect(store, current, pfcp, old.IPv4Address, old.IPv6Address); redirect != nil {
+					return ie.CauseRedirectionRequested, pfcp.RemoteSEID, []*ie.IE{redirect}
+				}
+			}
+		}
 	}
 	if err != nil || sm == nil {
 		logger.PfcpLog.Warnf("Restore SM context for rerouted PFCP Session Report: %v", err)
@@ -175,23 +184,33 @@ func (p *Processor) handleReroutedSessionReport(
 	if reportIdentityKey(upf, localIP, session.LocalSEID) == "" {
 		return ie.CauseSystemFailure, session.RemoteSEID, nil
 	}
-	cause, seid := p.processSessionReportLocked(sm, request, session.LocalSEID, remote)
+	cause, seid, ies := p.processSessionReportLocked(sm, request, session.LocalSEID, remote)
 	if cause != ie.CauseRequestAccepted {
-		return cause, seid, nil
+		return cause, seid, ies
 	}
 	v4, v6 := reportAddressFields(localIP)
 	return cause, seid, []*ie.IE{ie.NewFSEID(session.LocalSEID, v4, v6)}
 }
 
-func redirectSessionReport(pfcp smf_context.PFCPSessionSnapshot, oldV4, oldV6 net.IP) (uint8, uint64, []*ie.IE) {
+func (p *Processor) reportRedirect(
+	store *mongoSMContextStore, doc smContextDocument, pfcp smf_context.PFCPSessionSnapshot, oldV4, oldV6 net.IP,
+) (*ie.IE, error) {
 	target := pfcp.CPAddress
-	if target == nil || target.Equal(oldV4) || target.Equal(oldV6) || target.Equal(smf_context.GetSelf().ExternalIP()) {
-		// The currently recorded owner may still be active in MongoDB while
-		// its N4 path is unavailable. Do not redirect back to the failed address.
-		return ie.CauseSystemFailure, pfcp.RemoteSEID, nil
+	if doc.OwnerID == "" || doc.OwnerID == p.sessionOwnerID || doc.TakeoverPhase != "" ||
+		pfcp.RemoteSEID == 0 || target == nil || target.Equal(oldV4) || target.Equal(oldV6) ||
+		target.Equal(smf_context.GetSelf().ExternalIP()) {
+		return nil, nil
+	}
+	live := bson.M{"_id": doc.OwnerID, "set": p.takeoverSet,
+		"$expr": bson.M{"$gte": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
+	if err := store.takeoverOwners().FindOne(context.Background(), live).Err(); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	v4, v6 := reportAddressFields(target)
-	return ie.CauseRedirectionRequested, pfcp.RemoteSEID, []*ie.IE{ie.NewAlternativeSMFIPAddress(v4, v6)}
+	return ie.NewAlternativeSMFIPAddress(v4, v6), nil
 }
 
 func reportAddressFields(ip net.IP) (v4, v6 net.IP) {
