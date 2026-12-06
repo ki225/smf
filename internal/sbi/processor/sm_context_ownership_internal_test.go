@@ -85,6 +85,11 @@ func TestMongoSMContextOwnershipFencesStaleOperations(t *testing.T) {
 	update := e.update(t, releasedTestSetupResponse(t))
 	require.Equal(t, http.StatusNotFound, update.Code, update.Body.String())
 	requireUpdateOwnershipError(t, update, http.StatusNotFound, CONTEXT_NOT_FOUND)
+	deactivate := e.update(t, releasedTestUpCnxState(models.Smf_PDUSess_UpCnxState_DEACTIVATED))
+	requireUpdateOwnershipError(t, deactivate, http.StatusNotFound, CONTEXT_NOT_FOUND)
+	var deactivationError models.Smf_PDUSess_SmContextUpdateError
+	require.NoError(t, json.Unmarshal(deactivate.Body.Bytes(), &deactivationError))
+	require.Equal(t, models.Smf_PDUSess_UpCnxState_ACTIVATED, deactivationError.UpCnxState)
 	release := releaseResponseRequest(t, e.p, sm, chargingAMFRelease)
 	require.Equal(t, http.StatusNotFound, release.Code, release.Body.String())
 	require.ErrorIs(t, e.p.HandlePDUSessionSMContextLocalRelease(sm,
@@ -139,18 +144,32 @@ func TestMongoUpdateReservationFailureUsesSMContextUpdateError(t *testing.T) {
 	require.NoError(t, closeStore())
 	e.sm.OwnershipGeneration = 1
 
-	response := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(response)
-	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
-	body := releasedTestUpCnxState(models.Smf_PDUSess_UpCnxState_ACTIVATING)
-	e.p.HandlePDUSessionSMContextUpdate(c, body, e.sm.Ref)
-
-	requireUpdateOwnershipError(t, response, http.StatusInternalServerError, "SYSTEM_FAILURE")
-	var result models.Smf_PDUSess_SmContextUpdateError
-	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
-	require.Equal(t, models.Smf_PDUSess_UpCnxState_DEACTIVATED, result.UpCnxState)
-	require.Equal(t, models.Smf_PDUSess_UpCnxState_ACTIVATED, e.sm.UpCnxState)
-	require.Empty(t, e.pfcp.requests)
+	for _, tc := range []struct {
+		name      string
+		requested models.Smf_PDUSess_UpCnxState
+		current   models.Smf_PDUSess_UpCnxState
+		expected  models.Smf_PDUSess_UpCnxState
+	}{
+		{"activate", models.Smf_PDUSess_UpCnxState_ACTIVATING,
+			models.Smf_PDUSess_UpCnxState_ACTIVATED, models.Smf_PDUSess_UpCnxState_DEACTIVATED},
+		{"deactivate active connection", models.Smf_PDUSess_UpCnxState_DEACTIVATED,
+			models.Smf_PDUSess_UpCnxState_ACTIVATED, models.Smf_PDUSess_UpCnxState_ACTIVATED},
+		{"deactivate inactive connection", models.Smf_PDUSess_UpCnxState_DEACTIVATED,
+			models.Smf_PDUSess_UpCnxState_DEACTIVATED, models.Smf_PDUSess_UpCnxState_DEACTIVATED},
+		{"deactivate before activation", models.Smf_PDUSess_UpCnxState_DEACTIVATED,
+			"", models.Smf_PDUSess_UpCnxState_DEACTIVATED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.sm.UpCnxState = tc.current
+			response := e.update(t, releasedTestUpCnxState(tc.requested))
+			requireUpdateOwnershipError(t, response, http.StatusInternalServerError, "SYSTEM_FAILURE")
+			var result models.Smf_PDUSess_SmContextUpdateError
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
+			require.Equal(t, tc.expected, result.UpCnxState)
+			require.Equal(t, tc.current, e.sm.UpCnxState)
+			require.Empty(t, e.pfcp.requests)
+		})
+	}
 }
 
 func TestMongoUpdateReservationFailureReturnsMobilityUnsuccessfulTransfer(t *testing.T) {

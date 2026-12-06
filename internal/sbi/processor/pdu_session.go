@@ -434,7 +434,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	defer smContext.SMLock.Unlock()
 
 	if problem := p.reserveSBISessionOperation(c, smContext); problem != nil {
-		renderSMContextUpdateReservationError(c, body.JsonData, problem)
+		renderSMContextUpdateReservationError(c, body.JsonData, smContext.UpCnxState, problem)
 		return
 	}
 	defer p.endSessionOperation(smContext)
@@ -1408,18 +1408,28 @@ func splitFTEIDChosenByUPF(dcTunnel *smf_context.UPTunnel) bool {
 	return anNode != nil && anNode.UPF.AllocatesFTEID()
 }
 
-// renderSMContextUpdateReservationError builds the rejection from the incoming
-// procedure alone. This SMF has no reservation to alter the session or its N4 state.
+// renderSMContextUpdateReservationError builds a procedure-specific rejection.
+// This SMF has no reservation to alter the session or its N4 state.
 func renderSMContextUpdateReservationError(
-	c *gin.Context, request *models.Smf_PDUSess_SmContextUpdateData, problem *models.Smf_PDUSess_ExtProblemDetails,
+	c *gin.Context,
+	request *models.Smf_PDUSess_SmContextUpdateData,
+	currentUPState models.Smf_PDUSess_UpCnxState,
+	problem *models.Smf_PDUSess_ExtProblemDetails,
 ) {
 	body := &models.Smf_PDUSess_SmContextUpdateError{Error: problem}
 	if request == nil {
 		c.JSON(int(problem.Status), body)
 		return
 	}
-	if request.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING {
+	switch request.UpCnxState {
+	case models.Smf_PDUSess_UpCnxState_ACTIVATING:
 		body.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+	case models.Smf_PDUSess_UpCnxState_DEACTIVATED:
+		// The rejected request did not release the N3 tunnel.
+		body.UpCnxState = currentUPState
+		if body.UpCnxState == "" {
+			body.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+		}
 	}
 
 	cause := &ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified}
