@@ -31,6 +31,8 @@ import (
 const (
 	takeoverOwnerHeartbeat = 2 * time.Second
 	takeoverOwnerExpiry    = 8 * time.Second
+	takeoverPrepared       = "prepared"
+	takeoverSending        = "sending"
 )
 
 var errTakeoverUnavailable = errors.New("SM context takeover is unavailable")
@@ -59,7 +61,7 @@ func (s *mongoSMContextStore) takeoverOwners() *mongo.Collection {
 
 // EnableSMContextTakeover is called before starting PFCP and SBI. Each SMF uses
 // a process-specific owner identity, including after a restart of the same NF.
-func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string) error {
+func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string, enterprise uint16) error {
 	store, ok := p.smContextStore.(*mongoSMContextStore)
 	if !ok {
 		return ErrSMContextStoreDisabled
@@ -76,6 +78,7 @@ func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string) e
 		return fmt.Errorf("register SM context owner: %w", err)
 	}
 	p.takeoverSet = setID
+	p.takeoverEnterpriseID = enterprise
 	go func() {
 		ticker := time.NewTicker(takeoverOwnerHeartbeat)
 		defer ticker.Stop()
@@ -138,8 +141,11 @@ func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContex
 		})
 	}
 	if !work.accepted {
-		cause, sent, err := p.transferPFCPControl(work.sm, work.snapshot)
+		cause, sent, err := p.transferPFCPControl(store, work)
 		if err != nil {
+			if errors.Is(err, ErrSMContextOwnershipLost) {
+				p.removePendingTakeover(work, true)
+			}
 			work.uncertain = work.uncertain || sent
 			return nil, err
 		}
@@ -195,7 +201,7 @@ func (p *Processor) finishRejectedTakeover(store *mongoSMContextStore, work *pen
 	// Retain the snapshot and its increased generation. With no current
 	// owner, any eligible SMF can make the next attempt immediately.
 	if _, err := store.collection.UpdateOne(context.Background(), filter,
-		bson.M{"$unset": bson.M{"operation": "", "ownerId": ""}}); err != nil {
+		bson.M{"$unset": bson.M{"operation": "", "ownerId": "", "takeoverPhase": "", "takeoverEnterpriseId": ""}}); err != nil {
 		return err
 	}
 	p.removePendingTakeover(work, true)
@@ -211,7 +217,7 @@ func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id stri
 		}
 		return nil, err
 	}
-	if doc.OwnerID == p.sessionOwnerID || doc.Operation != "" ||
+	if doc.OwnerID == p.sessionOwnerID || !p.canRecoverTakeover(doc) ||
 		doc.Generation < 1 || doc.Generation == math.MaxInt64 {
 		return nil, errTakeoverUnavailable
 	}
@@ -241,31 +247,84 @@ func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id stri
 		return nil, err
 	}
 	sm.OwnershipGeneration, sm.OwnershipOperation, sm.PersistenceAttempted = doc.Generation+1, uuid.NewString(), true
-	return &pendingSMContextTakeover{sm: sm, snapshot: snapshot, previous: doc, rollback: rollback}, nil
+	return &pendingSMContextTakeover{
+		sm: sm, snapshot: snapshot, previous: doc, rollback: rollback,
+		uncertain: doc.TakeoverEnterpriseID != 0,
+	}, nil
+}
+
+func (p *Processor) canRecoverTakeover(doc smContextDocument) bool {
+	if doc.Operation == "" {
+		return doc.TakeoverPhase == "" && doc.TakeoverEnterpriseID == 0
+	}
+	if doc.OwnerID == "" {
+		return false
+	}
+	fenced := doc.TakeoverEnterpriseID != 0 && doc.TakeoverEnterpriseID == p.takeoverEnterpriseID
+	switch doc.TakeoverPhase {
+	case takeoverPrepared:
+		return doc.TakeoverEnterpriseID == 0 || fenced
+	case takeoverSending:
+		return fenced
+	default:
+		return false
+	}
 }
 
 func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pendingSMContextTakeover) error {
 	prev, claim := work.previous, p.sessionOwnership(work.sm)
+	if !p.canRecoverTakeover(prev) {
+		return ErrSMContextOwnershipLost
+	}
 	// Match the payload as well as the generation. The prior owner can finish
 	// an update in the same generation between our read and this CAS.
-	previous := bson.M{"ownerId": prev.OwnerID, "generation": prev.Generation,
-		"operation": bson.M{"$exists": false}, "payload": prev.Payload}
+	previous := bson.M{"_id": prev.Ref, "takeoverSet": p.takeoverSet,
+		"ownerId": prev.OwnerID, "generation": prev.Generation, "payload": prev.Payload,
+		"operation": bson.M{"$exists": false}, "takeoverPhase": bson.M{"$exists": false},
+		"takeoverEnterpriseId": bson.M{"$exists": false},
+	}
 	if prev.OwnerID == "" {
 		previous["ownerId"] = bson.M{"$exists": false}
 	}
-	filter := bson.M{"_id": prev.Ref, "takeoverSet": p.takeoverSet, "$or": bson.A{
-		previous,
-		bson.M{"ownerId": claim.ownerID, "generation": claim.generation, "operation": claim.operation},
-	}}
-	result, err := store.collection.UpdateOne(context.Background(), filter, bson.M{"$set": bson.M{
+	if prev.Operation != "" {
+		previous["operation"], previous["takeoverPhase"] = prev.Operation, prev.TakeoverPhase
+	}
+	if prev.TakeoverEnterpriseID != 0 {
+		previous["takeoverEnterpriseId"] = prev.TakeoverEnterpriseID
+	}
+	result, err := store.collection.UpdateOne(context.Background(), previous, bson.M{"$set": bson.M{
 		"ownerId": claim.ownerID, "generation": claim.generation, "operation": claim.operation,
+		"takeoverPhase": takeoverPrepared,
 	}})
+	if err != nil || result.MatchedCount != 0 {
+		return err
+	}
+	// A retry after an ambiguous write can recognize its exact claim
+	// without resetting the phase of a request that may have been sent.
+	current := claim.filter(work.sm.Ref)
+	current["takeoverPhase"] = bson.M{"$in": bson.A{takeoverPrepared, takeoverSending}}
+	err = store.collection.FindOne(context.Background(), current).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return ErrSMContextOwnershipLost
+	}
+	return err
+}
+
+func (p *Processor) beginTakeoverSend(store *mongoSMContextStore, sm *smf_context.SMContext) error {
+	filter := p.sessionOwnership(sm).filter(sm.Ref)
+	filter["takeoverPhase"] = bson.M{"$in": bson.A{takeoverPrepared, takeoverSending}}
+	fields := bson.M{"takeoverPhase": takeoverSending}
+	if p.takeoverEnterpriseID != 0 {
+		fields["takeoverEnterpriseId"] = p.takeoverEnterpriseID
+	}
+	result, err := store.collection.UpdateOne(context.Background(), filter, bson.M{"$set": fields})
 	return ownershipUpdateResult(result, err)
 }
 
-func (p *Processor) transferPFCPControl(sm *smf_context.SMContext, snapshot *smf_context.SMContextSnapshot) (
+func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendingSMContextTakeover) (
 	cause uint8, attempted bool, err error,
 ) {
+	sm, snapshot := work.sm, work.snapshot
 	client, ok := p.getActivePFCPClient().(SessionModificationPFCPClient)
 	if !ok {
 		return 0, false, errors.New("PFCP Session Modification client is unavailable")
@@ -294,8 +353,14 @@ func (p *Processor) transferPFCPControl(sm *smf_context.SMContext, snapshot *smf
 	if addr.To4() == nil {
 		ipv6 = addr
 	}
-	req := message.NewSessionModificationRequest(0, 0, session.RemoteSEID, 0, 0,
-		nodeID, ie.NewFSEID(session.LocalSEID, addr.To4(), ipv6))
+	ies := []*ie.IE{nodeID, ie.NewFSEID(session.LocalSEID, addr.To4(), ipv6)}
+	if p.takeoverEnterpriseID != 0 {
+		ies = append(ies, newTakeoverGenerationIE(p.takeoverEnterpriseID, sm.OwnershipGeneration))
+	}
+	req := message.NewSessionModificationRequest(0, 0, session.RemoteSEID, 0, 0, ies...)
+	if err := p.beginTakeoverSend(store, sm); err != nil {
+		return 0, false, err
+	}
 	reply, err := client.SendSessionModificationRequest(ctx, req, &net.UDPAddr{IP: nodeIP, Port: pfcpPeerPort}, session.LocalSEID)
 	if err != nil {
 		return 0, true, fmt.Errorf("transfer PFCP session control: %w", err)
@@ -308,6 +373,10 @@ func (p *Processor) transferPFCPControl(sm *smf_context.SMContext, snapshot *smf
 		return 0, true, err
 	}
 	if cause == ie.CauseRequestAccepted && reply.SEID() == session.LocalSEID {
+		if enterprise := p.takeoverEnterpriseID; enterprise != 0 &&
+			!hasTakeoverGeneration(reply.IEs, enterprise, sm.OwnershipGeneration) {
+			return 0, true, errors.New("UPF did not confirm the PFCP takeover generation")
+		}
 		return cause, true, nil
 	}
 	if cause >= ie.CauseRequestRejected && (reply.SEID() == session.LocalSEID || reply.SEID() == 0) {

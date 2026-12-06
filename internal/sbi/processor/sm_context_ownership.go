@@ -169,7 +169,7 @@ func (p *Processor) finishSessionOperation(sm *smf_context.SMContext) error {
 		return nil
 	}
 	_, err := store.collection.UpdateOne(context.Background(), p.sessionOwnership(sm).filter(sm.Ref),
-		bson.M{"$unset": bson.M{"operation": ""}})
+		bson.M{"$unset": bson.M{"operation": "", "takeoverPhase": "", "takeoverEnterpriseId": ""}})
 	if err == nil {
 		sm.OwnershipOperation = ""
 	}

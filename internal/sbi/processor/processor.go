@@ -23,6 +23,7 @@ type Processor struct {
 	smContextStore         smContextStore
 	sessionOwnerID         string
 	takeoverSet            string
+	takeoverEnterpriseID   uint16
 	takeoverLocks          [64]sync.Mutex
 	pendingTakeovers       sync.Map // map[SMContext.Ref]*pendingSMContextTakeover
 	pendingTakeoverReports sync.Map // local SEID -> takeoverReportPeer

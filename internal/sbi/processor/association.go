@@ -167,6 +167,9 @@ func (p *Processor) setupPfcpAssociation(
 	if response == nil || response.RecoveryTimeStamp == nil {
 		return fmt.Errorf("PFCP Association Setup Response from UPF%s is missing Recovery Time Stamp", upfStr)
 	}
+	if enterprise := p.takeoverEnterpriseID; enterprise != 0 && !hasTakeoverGeneration(response.IEs, enterprise, 0) {
+		return fmt.Errorf("UPF%s did not advertise PFCP takeover generation for enterprise %d", upfStr, enterprise)
+	}
 	recoveryTime, err := response.RecoveryTimeStamp.RecoveryTimeStamp()
 	if err != nil {
 		return fmt.Errorf("decode PFCP Association Setup Recovery Time Stamp from UPF%s: %w", upfStr, err)

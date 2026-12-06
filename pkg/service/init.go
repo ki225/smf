@@ -119,7 +119,8 @@ func NewApp(
 	}
 	smf.ctx, smf.cancel = context.WithCancel(ctx)
 	if cfg.Configuration.PFCP != nil && cfg.Configuration.PFCP.SMFSetID != "" {
-		if err := smf.processor.EnableSMContextTakeover(smf.ctx, cfg.Configuration.PFCP.SMFSetID); err != nil {
+		if err := smf.processor.EnableSMContextTakeover(smf.ctx, cfg.Configuration.PFCP.SMFSetID,
+			cfg.Configuration.PFCP.TakeoverEnterpriseID); err != nil {
 			smf.cancel()
 			if smf.closeSMContextStore != nil {
 				_ = smf.closeSMContextStore()
