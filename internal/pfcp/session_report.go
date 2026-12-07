@@ -44,7 +44,7 @@ func (s *PfcpServer) handleSessionReportRequest(
 	}
 
 	ies := append([]*ie.IE{ie.NewCause(cause)}, responseIEs...)
-	if cause == ie.CauseRequestAccepted {
+	if cause == ie.CauseRequestAccepted && !s.associationConfig().UsesSSET() {
 		for _, responseIE := range responseIEs {
 			if responseIE != nil && responseIE.Type == ie.FSEID {
 				if nodeID := s.localNodeIDIE(); nodeID != nil {

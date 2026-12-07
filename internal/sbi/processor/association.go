@@ -26,6 +26,10 @@ type ActivePFCPClient interface {
 	SendHeartbeatRequest(context.Context, *net.UDPAddr) (*message.HeartbeatResponse, error)
 }
 
+type sharedAssociationPFCPClient interface {
+	UpdateSharedAssociation(context.Context, *net.UDPAddr) (*message.AssociationUpdateResponse, error)
+}
+
 func (p *Processor) SetActivePFCPClient(client ActivePFCPClient) {
 	p.activePFCPMu.Lock()
 	p.activePFCPClient = client
@@ -157,15 +161,28 @@ func (p *Processor) setupPfcpAssociation(
 		return fmt.Errorf("go-pfcp active client is not configured")
 	}
 
-	response, err := client.SendAssociationSetupRequest(ctx, &net.UDPAddr{
+	addr := &net.UDPAddr{
 		IP:   upf.NodeID.ResolveNodeIdToIp(),
 		Port: pfcpPeerPort,
-	})
+	}
+	var sset, standby bool
+	if p.ProcessorSmf != nil && p.Config() != nil && p.Config().Configuration != nil {
+		config := p.Config().Configuration.PFCP
+		sset = config.UsesSSET()
+		standby = sset && config.SSETStandby
+	}
+	if standby {
+		return p.joinSharedAssociation(ctx, upf, addr, client)
+	}
+	response, err := client.SendAssociationSetupRequest(ctx, addr)
 	if err != nil {
 		return err
 	}
 	if response == nil || response.RecoveryTimeStamp == nil {
 		return fmt.Errorf("PFCP Association Setup Response from UPF%s is missing Recovery Time Stamp", upfStr)
+	}
+	if sset && (response.UPFunctionFeatures == nil || !response.UPFunctionFeatures.HasSSET()) {
+		return fmt.Errorf("UPF%s did not advertise SSET", upfStr)
 	}
 	if enterprise := p.takeoverEnterpriseID; enterprise != 0 && !hasTakeoverGeneration(response.IEs, enterprise, 0) {
 		return fmt.Errorf("UPF%s did not advertise PFCP takeover generation for enterprise %d", upfStr, enterprise)
@@ -185,6 +202,43 @@ func (p *Processor) setupPfcpAssociation(
 
 	logger.MainLog.Infof("Received PFCP Association Setup Accepted Response from UPF%s", upfStr)
 	logger.MainLog.Infof("UPF(%s) setup association", upf.NodeID.ResolveNodeIdToIp().String())
+	return nil
+}
+
+func (p *Processor) joinSharedAssociation(
+	ctx context.Context, upf *smf_context.UPF, addr *net.UDPAddr, client ActivePFCPClient,
+) error {
+	shared, ok := client.(sharedAssociationPFCPClient)
+	if !ok {
+		return fmt.Errorf("shared association PFCP client is not configured")
+	}
+	response, err := shared.UpdateSharedAssociation(ctx, addr)
+	if err != nil {
+		return err
+	}
+	if response == nil {
+		return fmt.Errorf("missing shared PFCP association Update Response")
+	}
+	var features []byte
+	if response.UPFunctionFeatures != nil {
+		features, err = response.UPFunctionFeatures.UPFunctionFeatures()
+		if err != nil {
+			return fmt.Errorf("decode shared PFCP association features: %w", err)
+		}
+	}
+	heartbeat, err := client.SendHeartbeatRequest(ctx, addr)
+	if err != nil {
+		return err
+	}
+	if heartbeat == nil || heartbeat.RecoveryTimeStamp == nil {
+		return fmt.Errorf("shared PFCP association Heartbeat Response lacks Recovery Time Stamp")
+	}
+	recoveryTime, err := heartbeat.RecoveryTimeStamp.RecoveryTimeStamp()
+	if err != nil {
+		return err
+	}
+	upf.SetRecoveryTimeStamp(recoveryTime)
+	upf.SetUPFunctionFeatures(features)
 	return nil
 }
 

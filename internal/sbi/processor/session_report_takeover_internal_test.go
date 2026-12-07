@@ -25,6 +25,15 @@ type reportTakeoverTestApp struct {
 func (a reportTakeoverTestApp) Config() *factory.Config { return a.config }
 
 func TestMongoReroutedReportTakesOverFromLiveOwnerAndRedirectsWhileBusy(t *testing.T) {
+	for _, mode := range []string{"mpas", "sset"} {
+		t.Run(mode, func(t *testing.T) {
+			checkMongoReroutedReportTakeover(t, mode)
+		})
+	}
+}
+
+func checkMongoReroutedReportTakeover(t *testing.T, mode string) {
+	t.Helper()
 	const set, upf, oldCP = "test.smfset.example.org", "192.0.2.58", "192.0.2.10"
 	b, c := &Processor{takeoverSet: set}, &Processor{takeoverSet: set}
 	connectOwnershipTestStore(t, b)
@@ -44,6 +53,10 @@ func TestMongoReroutedReportTakesOverFromLiveOwnerAndRedirectsWhileBusy(t *testi
 	config := *factory.SmfConfig
 	configuration := *config.Configuration
 	config.Configuration = &configuration
+	pfcpConfig := *configuration.PFCP
+	pfcpConfig.AssociationMode = mode
+	pfcpConfig.SMFSetID = set
+	configuration.PFCP = &pfcpConfig
 	configuration.SNssaiInfo = []*factory.SnssaiInfoItem{{
 		SNssai: snapshot.SNSSAI, DnnInfos: []*factory.SnssaiDnnInfoItem{{Dnn: snapshot.DNN}},
 	}}
@@ -111,6 +124,11 @@ func TestMongoReroutedReportTakesOverFromLiveOwnerAndRedirectsWhileBusy(t *testi
 	require.Len(t, fixture.pfcp.requests, 1)
 	transfer := <-fixture.pfcp.requests
 	require.Equal(t, old.RemoteSEID, transfer.SEID())
+	if mode == "sset" {
+		require.Nil(t, transfer.NodeID, "SSET keeps the existing association")
+	} else {
+		require.NotNil(t, transfer.NodeID, "MPAS identifies the new association")
+	}
 	cp, err := ies[0].FSEID()
 	require.NoError(t, err)
 	require.True(t, cp.IPv4Address.Equal(smf_context.GetSelf().ExternalIP()))

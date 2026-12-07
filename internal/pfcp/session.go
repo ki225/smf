@@ -127,7 +127,8 @@ func (s *PfcpServer) SendSessionModificationRequest(
 	}
 	// A UPF that rejects a takeover may have no CP F-SEID for the
 	// requesting SMF. It can return the rejection with header SEID zero.
-	takeoverRejection := request.NodeID != nil && response.SEID() == 0 && cause >= ie.CauseRequestRejected
+	takeover := request.NodeID != nil || (s.associationConfig().UsesSSET() && request.CPFSEID != nil)
+	takeoverRejection := takeover && response.SEID() == 0 && cause >= ie.CauseRequestRejected
 	if response.SEID() != localSEID && !takeoverRejection {
 		return nil, fmt.Errorf(
 			"PFCP Session Modification Response from %v has SEID %d, want %d",
