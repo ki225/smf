@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
 	"github.com/free5gc/openapi/models"
@@ -47,6 +48,34 @@ func (a *eventExposureServerTestApp) Config() *factory.Config          { return 
 func (a *eventExposureServerTestApp) Consumer() *consumer.Consumer     { return a.consumer }
 func (a *eventExposureServerTestApp) Processor() *processor.Processor  { return a.processor }
 func (*eventExposureServerTestApp) CancelContext() context.Context     { return context.Background() }
+
+type setRoleTestApp struct {
+	eventExposureServerTestApp
+	active bool
+}
+
+func (a *setRoleTestApp) SMFSetActive() bool { return a.active }
+func (a *setRoleTestApp) SMFSetReady() bool  { return a.active }
+
+func TestSBIRoutesRejectRequestsAfterSMFSetDemotion(t *testing.T) {
+	previous := factory.SmfConfig
+	factory.SmfConfig = &factory.Config{Configuration: &factory.Configuration{}}
+	t.Cleanup(func() { factory.SmfConfig = previous })
+	app := &setRoleTestApp{active: true}
+	router := newRouter(&Server{ServerSmf: app})
+	router.POST("/session", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	request := func(method, path string) int {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(method, path, nil))
+		return response.Code
+	}
+	require.Equal(t, http.StatusOK, request(http.MethodGet, "/readyz"))
+	require.Equal(t, http.StatusNoContent, request(http.MethodPost, "/session"))
+	app.active = false
+	require.Equal(t, http.StatusServiceUnavailable, request(http.MethodGet, "/readyz"))
+	require.Equal(t, http.StatusServiceUnavailable, request(http.MethodPost, "/session"))
+}
 
 func TestEventExposureRouteAndServiceGating(t *testing.T) {
 	disabled := newEventExposureTestRouter(t, false)

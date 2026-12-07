@@ -143,6 +143,18 @@ func (s *PfcpServer) LocalAddr() *net.UDPAddr {
 	return addr
 }
 
+func (s *PfcpServer) canSendPFCP() bool {
+	role, ok := s.smfIface.(interface{ SMFSetActive() bool })
+	return !ok || role.SMFSetActive()
+}
+
+func (s *PfcpServer) writeDatagram(packet []byte, addr *net.UDPAddr) (int, error) {
+	if !s.canSendPFCP() {
+		return 0, fmt.Errorf("SMF Set is on standby")
+	}
+	return s.conn.WriteToUDP(packet, addr)
+}
+
 func (s *PfcpServer) Run(wg *sync.WaitGroup) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -218,6 +230,9 @@ func (s *PfcpServer) main(wg *sync.WaitGroup) {
 }
 
 func (s *PfcpServer) transactionHandler(msg message.Message, addr *net.UDPAddr) {
+	if !s.canSendPFCP() {
+		return
+	}
 	transactionID := TransactionID(addr, msg.Sequence())
 	if msg.IsRequest() {
 		rx, found := s.loadRxTransaction(transactionID)

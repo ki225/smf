@@ -301,7 +301,7 @@ func (s *PfcpServer) UpdateSharedAssociation(
 		return nil, err
 	}
 	if err = requireAcceptedCause(response.Cause); err != nil {
-		return nil, err
+		return response, err
 	}
 	return response, nil
 }

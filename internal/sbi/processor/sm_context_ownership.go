@@ -73,6 +73,9 @@ func (p *Processor) ReadSMContextOwner(ctx context.Context, ref string) (SMConte
 // The caller authorizes the transfer. A busy session cannot transfer during an operation.
 // Generation zero is reserved for snapshots written before ownership was added.
 func (p *Processor) AcquireSMContextOwnership(ctx context.Context, ref string, generation int64) (int64, error) {
+	if !p.canMutateSession() {
+		return 0, ErrSMContextOwnershipLost
+	}
 	store, ok := p.smContextStore.(*mongoSMContextStore)
 	if !ok {
 		return 0, ErrSMContextStoreDisabled
@@ -110,6 +113,9 @@ func (p *Processor) removeSessionOwnershipTombstone(sm *smf_context.SMContext) e
 }
 
 func (p *Processor) createSMContextSnapshot(sm *smf_context.SMContext) error {
+	if !p.canMutateSession() {
+		return ErrSMContextOwnershipLost
+	}
 	store, ok := p.smContextStore.(*mongoSMContextStore)
 	if !ok {
 		return p.saveSMContext(sm)
@@ -132,6 +138,9 @@ func (p *Processor) createSMContextSnapshot(sm *smf_context.SMContext) error {
 // beginSessionOperation reserves a generation before a procedure mutates SBI
 // or PFCP state. The caller holds SMLock until after endSessionOperation.
 func (p *Processor) beginSessionOperation(sm *smf_context.SMContext) error {
+	if !p.canMutateSession() {
+		return ErrSMContextOwnershipLost
+	}
 	store, ok := p.smContextStore.(*mongoSMContextStore)
 	if !ok {
 		return nil

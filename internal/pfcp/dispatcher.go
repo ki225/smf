@@ -20,6 +20,9 @@ func (s *PfcpServer) SetDispatch(dispatch func(message.Message, *net.UDPAddr)) {
 
 // Dispatch routes concrete go-pfcp request messages to SMF handlers.
 func (s *PfcpServer) Dispatch(msg message.Message, addr *net.UDPAddr) {
+	if !s.canSendPFCP() {
+		return
+	}
 	var response message.Message
 	var afterResponse func()
 	switch request := msg.(type) {
