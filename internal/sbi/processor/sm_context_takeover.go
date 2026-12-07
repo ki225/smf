@@ -372,17 +372,23 @@ func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendin
 	}
 	local := smf_context.GetSelf()
 	addr := local.ExternalIP()
-	nodeID := ie.NewNodeIDHeuristic(p.Config().Configuration.PFCP.NodeID)
-	if addr == nil || addr.IsUnspecified() || nodeID == nil {
-		return 0, false, errors.New("local PFCP Node ID or CP F-SEID address is unavailable")
+	if addr == nil || addr.IsUnspecified() {
+		return 0, false, errors.New("local CP F-SEID address is unavailable")
 	}
 	var ipv6 net.IP
 	if addr.To4() == nil {
 		ipv6 = addr
 	}
-	// TS 29.244 5.22.3 (3)-(4): the new SMF identifies itself and can replace
-	// the CP F-SEID with a Session Modification addressed to the original UP F-SEID.
-	ies := []*ie.IE{nodeID, ie.NewFSEID(session.LocalSEID, addr.To4(), ipv6)}
+	ies := []*ie.IE{ie.NewFSEID(session.LocalSEID, addr.To4(), ipv6)}
+	config := p.Config().Configuration.PFCP
+	if !config.UsesSSET() {
+		// TS 29.244 5.22.3 (3): MPAS changes the controlling association's Node ID.
+		nodeID := ie.NewNodeIDHeuristic(config.NodeID)
+		if nodeID == nil {
+			return 0, false, errors.New("local PFCP Node ID is unavailable")
+		}
+		ies = append(ies, nodeID)
+	}
 	if p.takeoverEnterpriseID != 0 {
 		ies = append(ies, newTakeoverGenerationIE(p.takeoverEnterpriseID, sm.OwnershipGeneration))
 	}

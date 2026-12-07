@@ -408,6 +408,64 @@ func TestSendAssociationSetupRequest(t *testing.T) {
 	}
 }
 
+func TestSSETSetupAndSharedAssociationUpdate(t *testing.T) {
+	const setID = "setha.smfset.example.org"
+	active, _ := startTestPfcpServer(t)
+	standby, _ := startTestPfcpServer(t)
+	active.smfIface = &fakeSmf{cfg: &factory.Config{Configuration: &factory.Configuration{
+		PFCP: &factory.PFCP{
+			NodeID: "active.example.org", SMFSetID: setID, AssociationMode: "sset",
+			SSETPeerAddresses: []string{"192.0.2.31"},
+		},
+	}}}
+	standby.smfIface = &fakeSmf{cfg: &factory.Config{Configuration: &factory.Configuration{
+		PFCP: &factory.PFCP{
+			NodeID: "standby.example.org", SMFSetID: setID, AssociationMode: "sset", SSETStandby: true,
+		},
+	}}}
+	peer, done := startAssociationPeer(t, func(received message.Message) (message.Message, error) {
+		request, ok := received.(*message.AssociationSetupRequest)
+		if !ok || request.NodeID == nil || request.CPFunctionFeatures == nil {
+			return nil, fmt.Errorf("expected SSET Association Setup, got %T", received)
+		}
+		node, _ := request.NodeID.NodeID()
+		bits, _ := request.CPFunctionFeatures.CPFunctionFeatures()
+		if node != setID || len(bits) != 1 || bits[0] != cpFeatureSSET || request.SMFSetID != nil ||
+			request.PFCPSessionRetentionInformation == nil || len(request.AlternativeSMFIPAddress) != 1 {
+			return nil, fmt.Errorf("unexpected SSET Association Setup, node %q, features %x", node, bits)
+		}
+		return message.NewAssociationSetupResponse(request.Sequence(),
+			ie.NewNodeIDHeuristic("127.0.0.2"), ie.NewCause(ie.CauseRequestAccepted),
+			ie.NewRecoveryTimeStamp(time.Now())), nil
+	})
+	if _, err := active.SendAssociationSetupRequest(context.Background(), peer); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := standby.SendAssociationSetupRequest(context.Background(), peer); err == nil {
+		t.Fatal("standby attempted to replace the shared Association")
+	}
+	peer, done = startAssociationPeer(t, func(received message.Message) (message.Message, error) {
+		request, ok := received.(*message.AssociationUpdateRequest)
+		if !ok || request.NodeID == nil {
+			return nil, fmt.Errorf("expected Association Update from B, got %T", received)
+		}
+		if node, err := request.NodeID.NodeID(); err != nil || node != setID {
+			return nil, fmt.Errorf("standby used Node ID %q: %v", node, err)
+		}
+		return message.NewAssociationUpdateResponse(request.Sequence(),
+			ie.NewNodeIDHeuristic("127.0.0.2"), ie.NewCause(ie.CauseRequestAccepted)), nil
+	})
+	if _, err := standby.UpdateSharedAssociation(context.Background(), peer); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSendAssociationSetupRequestRejectsMissingMandatoryIE(t *testing.T) {
 	s, _ := startTestPfcpServer(t)
 	peerAddr, peerDone := startAssociationPeer(t, func(received message.Message) (message.Message, error) {

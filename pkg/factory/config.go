@@ -396,6 +396,10 @@ type PFCP struct {
 	NodeID       string `yaml:"nodeID,omitempty" valid:"host,required"`
 	// SMFSetID enables N4 takeover between members using a shared context store.
 	SMFSetID string `yaml:"smfSetId,omitempty" valid:"optional"`
+	// An omitted association mode preserves the existing MPAS behavior.
+	AssociationMode   string   `yaml:"associationMode,omitempty"`
+	SSETStandby       bool     `yaml:"ssetStandby,omitempty"`
+	SSETPeerAddresses []string `yaml:"ssetPeerAddresses,omitempty"`
 	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
 	TakeoverEnterpriseID          uint16 `yaml:"takeoverEnterpriseId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
@@ -404,6 +408,17 @@ type PFCP struct {
 	AssocFailAlertInterval time.Duration `yaml:"assocFailAlertInterval,omitempty" valid:"type(time.Duration),optional"`
 	AssocFailRetryInterval time.Duration `yaml:"assocFailRetryInterval,omitempty" valid:"type(time.Duration),optional"`
 	HeartbeatInterval      time.Duration `yaml:"heartbeatInterval,omitempty" valid:"type(time.Duration),optional"`
+}
+
+func (p *PFCP) UsesSSET() bool {
+	return p != nil && p.AssociationMode == "sset"
+}
+
+func (p *PFCP) AssociationNodeID() string {
+	if p.UsesSSET() {
+		return strings.ToLower(p.SMFSetID)
+	}
+	return p.NodeID
 }
 
 const (
@@ -449,6 +464,24 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	switch p.AssociationMode {
+	case "", "mpas":
+		if p.SSETStandby || len(p.SSETPeerAddresses) != 0 {
+			return false, fmt.Errorf("pfcp.ssetStandby and pfcp.ssetPeerAddresses require associationMode: sset")
+		}
+	case "sset":
+		if p.SMFSetID == "" {
+			return false, fmt.Errorf("pfcp.associationMode: sset requires pfcp.smfSetId")
+		}
+		for _, address := range p.SSETPeerAddresses {
+			ip := net.ParseIP(address)
+			if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+				return false, fmt.Errorf("invalid pfcp.ssetPeerAddresses IP address %q", address)
+			}
+		}
+	default:
+		return false, fmt.Errorf("pfcp.associationMode must be mpas or sset")
+	}
 	if p.TakeoverEnterpriseID == 10415 || (p.TakeoverEnterpriseID != 0 && p.SMFSetID == "") {
 		return false, fmt.Errorf("pfcp.takeoverEnterpriseId requires a non-3GPP enterprise ID and pfcp.smfSetId")
 	}
