@@ -466,6 +466,47 @@ func TestSSETSetupAndSharedAssociationUpdate(t *testing.T) {
 	}
 }
 
+func TestSSETUpdatePreservesTheMissingAssociationCause(t *testing.T) {
+	s, _ := startTestPfcpServer(t)
+	s.smfIface = &fakeSmf{cfg: &factory.Config{Configuration: &factory.Configuration{
+		PFCP: &factory.PFCP{SMFSetID: "setha.smfset.example.org", AssociationMode: "sset"},
+	}}}
+	peer, done := startAssociationPeer(t, func(received message.Message) (message.Message, error) {
+		return message.NewAssociationUpdateResponse(received.Sequence(),
+			ie.NewNodeIDHeuristic("127.0.0.2"), ie.NewCause(ie.CauseNoEstablishedPFCPAssociation)), nil
+	})
+	response, err := s.UpdateSharedAssociation(context.Background(), peer)
+	if err == nil || response == nil {
+		t.Fatalf("expected the rejected Update Response alongside the error, got %v, %v", response, err)
+	}
+	assertCause(t, response.Cause, ie.CauseNoEstablishedPFCPAssociation)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type smfWithSetRole struct {
+	fakeSmf
+	active bool
+}
+
+func (s *smfWithSetRole) SMFSetActive() bool { return s.active }
+
+func TestSMFSetDemotionBlocksPFCPWrites(t *testing.T) {
+	role := &smfWithSetRole{fakeSmf: fakeSmf{cfg: &factory.Config{}}, active: true}
+	s := NewPfcpServer(role, "127.0.0.1")
+	conn := &scriptedResponseConn{writes: make(chan error, 2)}
+	s.conn = conn
+	_, _ = s.writeDatagram(nil, testPeerAddr)
+	role.active = false
+	if _, err := s.writeDatagram(nil, testPeerAddr); err == nil {
+		t.Fatal("demoted SMF wrote a PFCP datagram")
+	}
+	if got := conn.writeCount.Load(); got != 1 {
+		t.Fatalf("socket writes = %d, want one from Active SMF", got)
+	}
+}
+
 func TestSendAssociationSetupRequestRejectsMissingMandatoryIE(t *testing.T) {
 	s, _ := startTestPfcpServer(t)
 	peerAddr, peerDone := startAssociationPeer(t, func(received message.Message) (message.Message, error) {

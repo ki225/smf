@@ -400,6 +400,7 @@ type PFCP struct {
 	AssociationMode   string   `yaml:"associationMode,omitempty"`
 	SSETStandby       bool     `yaml:"ssetStandby,omitempty"`
 	SSETPeerAddresses []string `yaml:"ssetPeerAddresses,omitempty"`
+	ActiveSetLease    bool     `yaml:"activeSetLease,omitempty"`
 	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
 	TakeoverEnterpriseID          uint16 `yaml:"takeoverEnterpriseId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
@@ -464,6 +465,9 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.ActiveSetLease && (!p.UsesSSET() || p.SSETStandby) {
+		return false, fmt.Errorf("pfcp.activeSetLease requires associationMode: sset with no static ssetStandby role")
+	}
 	switch p.AssociationMode {
 	case "", "mpas":
 		if p.SSETStandby || len(p.SSETPeerAddresses) != 0 {

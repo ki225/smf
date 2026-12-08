@@ -26,6 +26,9 @@ func InitPFCPFunc(pCtx context.Context) (func(app *service.SmfApp) error, func()
 		// PfcpServer is now the sole production owner of UDP 8805 and every
 		// Tx/Rx transaction. The shared context controls per-UPF active loops.
 		smfContext.PfcpContext, smfContext.PfcpCancelFunc = context.WithCancel(pCtx)
+		// Demotion cancels the app even if its original process context is live.
+		stopOnDemotion := context.AfterFunc(app.CancelContext(), smfContext.PfcpCancelFunc)
+		context.AfterFunc(smfContext.PfcpContext, func() { stopOnDemotion() })
 		newServer := pfcp.NewPfcpServer(app, smfContext.ListenIP().String())
 		newServer.SetAssociationStateManager(app.Processor())
 		newServer.SetSessionReportHandler(app.Processor())

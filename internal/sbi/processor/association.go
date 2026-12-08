@@ -2,10 +2,12 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
 
+	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 
 	nasie "github.com/free5gc/nas/ie"
@@ -17,6 +19,8 @@ import (
 )
 
 const pfcpPeerPort = 8805
+
+var errNoSharedAssociation = errors.New("UPF has no shared PFCP association")
 
 // ActivePFCPClient is the active node-level PFCP transport needed by the
 // association state machine. *pfcp.PfcpServer satisfies this interface without
@@ -69,14 +73,16 @@ func (p *Processor) ToBeAssociatedWithUPF(smfPfcpContext context.Context, upf *s
 			logger.MainLog.Errorf("PFCP Heartbeat error: %v", err)
 		}
 
-		// Heartbeat loss, a changed Recovery Time Stamp, or external
-		// association cancellation invalidates every PFCP session on this UPF.
-		p.releaseAllResourcesOfUPF(upf, upfStr)
 		if smfPfcpContext.Err() != nil {
+			// A departing SSET leader leaves sessions for its successor.
+			if !p.usesActiveSetLease() {
+				p.releaseAllResourcesOfUPF(upf, upfStr)
+			}
 			upf.CancelAssociation()
 			logger.MainLog.Infoln("Canceled SMF PFCP context")
 			return
 		}
+		p.releaseAllResourcesOfUPF(upf, upfStr)
 	}
 }
 
@@ -174,6 +180,13 @@ func (p *Processor) setupPfcpAssociation(
 	if standby {
 		return p.joinSharedAssociation(ctx, upf, addr, client)
 	}
+	if p.usesActiveSetLease() {
+		// A promoted member must distinguish an absent association from a
+		// timeout or rejection, which cannot safely trigger a new Setup.
+		if err := p.joinSharedAssociation(ctx, upf, addr, client); !errors.Is(err, errNoSharedAssociation) {
+			return err
+		}
+	}
 	response, err := client.SendAssociationSetupRequest(ctx, addr)
 	if err != nil {
 		return err
@@ -214,6 +227,11 @@ func (p *Processor) joinSharedAssociation(
 	}
 	response, err := shared.UpdateSharedAssociation(ctx, addr)
 	if err != nil {
+		if response != nil && response.Cause != nil {
+			if cause, decodeErr := response.Cause.Cause(); decodeErr == nil && cause == ie.CauseNoEstablishedPFCPAssociation {
+				return errNoSharedAssociation
+			}
+		}
 		return err
 	}
 	if response == nil {

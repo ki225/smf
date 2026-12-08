@@ -102,6 +102,59 @@ func TestSSETStandbyAdoptsExistingUPFAssociation(t *testing.T) {
 	}
 }
 
+func TestSSETLeaseHolderOnlySetsUpAfterMissingAssociation(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		cause uint8
+		setup bool
+	}{
+		{name: "reuse", cause: ie.CauseRequestAccepted},
+		{name: "bootstrap", cause: ie.CauseNoEstablishedPFCPAssociation, setup: true},
+		{name: "rejection", cause: ie.CauseRequestRejected},
+		{name: "timeout"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upf := newActiveAssociationTestUPF(t)
+			p := &Processor{ProcessorSmf: reportTakeoverTestApp{config: &factory.Config{
+				Configuration: &factory.Configuration{PFCP: &factory.PFCP{
+					AssociationMode: "sset", SMFSetID: "setha.smfset.example.org", ActiveSetLease: true,
+				}},
+			}}}
+			recoveryTime := time.Now().UTC().Truncate(time.Second)
+			setup := false
+			p.SetActivePFCPClient(&fakeSharedAssociationClient{
+				fakeActivePFCPClient: fakeActivePFCPClient{
+					setup: func(*net.UDPAddr) (*message.AssociationSetupResponse, error) {
+						setup = true
+						return message.NewAssociationSetupResponse(1,
+							ie.NewRecoveryTimeStamp(recoveryTime),
+							ie.NewUPFunctionFeatures(0, 0, 0x08),
+						), nil
+					},
+					heartbeat: func(*net.UDPAddr) (*message.HeartbeatResponse, error) {
+						return message.NewHeartbeatResponse(1, ie.NewRecoveryTimeStamp(recoveryTime)), nil
+					},
+				},
+				update: func() (*message.AssociationUpdateResponse, error) {
+					if tt.cause == 0 {
+						return nil, context.DeadlineExceeded
+					}
+					response := message.NewAssociationUpdateResponse(1, ie.NewCause(tt.cause))
+					if tt.cause == ie.CauseRequestAccepted {
+						return response, nil
+					}
+					return response, errors.New("association update rejected")
+				},
+			})
+			err := p.setupPfcpAssociation(context.Background(), upf, "")
+			wantErr := tt.cause != ie.CauseRequestAccepted && !tt.setup
+			if setup != tt.setup || (err != nil) != wantErr {
+				t.Fatalf("Setup sent = %t, want %t, error = %v, expect error = %t", setup, tt.setup, err, wantErr)
+			}
+		})
+	}
+}
+
 func (f *fakeActivePFCPClient) SendAssociationReleaseRequest(
 	ctx context.Context,
 	addr *net.UDPAddr,

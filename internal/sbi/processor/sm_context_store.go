@@ -169,6 +169,9 @@ func (p *Processor) snapshotSMContext(sm *smf_context.SMContext) smf_context.SMC
 }
 
 func (p *Processor) saveSMContextWithContext(ctx context.Context, sm *smf_context.SMContext) error {
+	if !p.canMutateSession() {
+		return ErrSMContextOwnershipLost
+	}
 	if p.smContextStore == nil {
 		return nil
 	}
@@ -219,6 +222,9 @@ func (p *Processor) persistNewSMContext(c *gin.Context, sm *smf_context.SMContex
 }
 
 func (p *Processor) deleteSMContextSnapshot(sm *smf_context.SMContext) error {
+	if !p.canMutateSession() {
+		return ErrSMContextOwnershipLost
+	}
 	p.snapshotRetries.Delete(sm)
 	if p.smContextStore == nil || (!sm.PersistenceAttempted && sm.OwnershipGeneration == 0) {
 		return nil

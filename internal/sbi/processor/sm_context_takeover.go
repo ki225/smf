@@ -106,6 +106,9 @@ func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContex
 }
 
 func (p *Processor) lookupOrTakeoverSMContextForReport(ref, upf string, reportKeys []string) (*smf_context.SMContext, error) {
+	if !p.canMutateSession() {
+		return nil, ErrSMContextOwnershipLost
+	}
 	store, enabled := p.smContextStore.(*mongoSMContextStore)
 	if local := smf_context.GetSMContextByRef(ref); local != nil || !enabled || p.takeoverSet == "" {
 		return local, nil
@@ -170,6 +173,9 @@ func (p *Processor) lookupOrTakeoverSMContextForReport(ref, upf string, reportKe
 		work.accepted = true
 	}
 	// A confirmed N4 transfer needs only the persistence step on retry.
+	if !p.canMutateSession() {
+		return nil, ErrSMContextOwnershipLost
+	}
 	recovered := work.sm.SnapshotForRecovery()
 	if recovered.Recovery == nil || !recovered.Recovery.RecoveryTime.Equal(work.snapshot.Recovery.RecoveryTime) {
 		return nil, errors.New("restored SM context is no longer recoverable")
@@ -291,6 +297,9 @@ func (p *Processor) canRecoverTakeover(doc smContextDocument) bool {
 }
 
 func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pendingSMContextTakeover) error {
+	if !p.canMutateSession() {
+		return ErrSMContextOwnershipLost
+	}
 	prev, claim := work.previous, p.sessionOwnership(work.sm)
 	if !p.canRecoverTakeover(prev) {
 		return ErrSMContextOwnershipLost
@@ -330,6 +339,9 @@ func (p *Processor) claimSMContextTakeover(store *mongoSMContextStore, work *pen
 }
 
 func (p *Processor) beginTakeoverSend(store *mongoSMContextStore, sm *smf_context.SMContext, reportKey string) error {
+	if !p.canMutateSession() {
+		return ErrSMContextOwnershipLost
+	}
 	filter := p.sessionOwnership(sm).filter(sm.Ref)
 	filter["takeoverPhase"] = bson.M{"$in": bson.A{takeoverPrepared, takeoverSending}}
 	// Persist the sending phase before changing N4 so recovery can reconcile

@@ -135,7 +135,7 @@ func (tx *TxTransaction) send(request message.Message) error {
 	tx.resetTimerLocked()
 	tx.mu.Unlock()
 
-	if _, err := tx.server.conn.WriteToUDP(packet, tx.destAddr); err != nil {
+	if _, err := tx.server.writeDatagram(packet, tx.destAddr); err != nil {
 		return fmt.Errorf("send PFCP request transaction %q: %w", tx.id, err)
 	}
 	return nil
@@ -199,7 +199,7 @@ func (tx *TxTransaction) handleTimeout(generation uint64) {
 	if len(packet) == 0 {
 		return
 	}
-	if _, err := tx.server.conn.WriteToUDP(packet, destination); err != nil {
+	if _, err := tx.server.writeDatagram(packet, destination); err != nil {
 		tx.server.log.Errorf("retransmit PFCP request %q (#%d): %v", tx.id, retransmission, err)
 	}
 }
@@ -346,7 +346,7 @@ func (rx *RxTransaction) send(response message.Message) error {
 	// Keep the transaction claimed while the write is in progress. The main
 	// loop cannot process a duplicate request concurrently, and holding this
 	// lock prevents a timer or Stop from retiring the transaction mid-write.
-	_, err := rx.server.conn.WriteToUDP(packet, rx.destAddr)
+	_, err := rx.server.writeDatagram(packet, rx.destAddr)
 	if err != nil {
 		report, rerouted := response.(*message.SessionReportResponse)
 		if !rerouted || report.CPFSEID == nil {
@@ -386,7 +386,7 @@ func (rx *RxTransaction) recv(found bool) (bool, error) {
 	if len(packet) == 0 {
 		return false, nil
 	}
-	if _, err := rx.server.conn.WriteToUDP(packet, destination); err != nil {
+	if _, err := rx.server.writeDatagram(packet, destination); err != nil {
 		return false, fmt.Errorf("retransmit PFCP response transaction %q: %w", rx.id, err)
 	}
 	return false, nil
