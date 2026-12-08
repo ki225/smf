@@ -322,8 +322,21 @@ func (a *SmfApp) terminateProcedure() {
 
 	// no heartbeat PATCH or re-registration PUT may land after the deregistration
 	a.Consumer().WaitHeartbeatStopped()
+	a.deregisterNFInstance()
 
-	// deregister with NRF
+	a.sbiServer.Stop()
+	logger.MainLog.Infof("SMF SBI Server terminated")
+	if a.metricsServer != nil {
+		a.metricsServer.Stop()
+		logger.MainLog.Infof("SMF Metrics Server terminated")
+	}
+}
+
+func (a *SmfApp) deregisterNFInstance() {
+	// The next leader registers under the same ID. Let the NRF expire an abandoned profile.
+	if a.cfg.Configuration.SharedNfInstanceId != "" {
+		return
+	}
 	err := a.Consumer().SendDeregisterNFInstance()
 	if err != nil {
 		switch apiErr := err.(type) {
@@ -342,12 +355,6 @@ func (a *SmfApp) terminateProcedure() {
 		logger.MainLog.Infof("Deregister from NRF successfully")
 	}
 
-	a.sbiServer.Stop()
-	logger.MainLog.Infof("SMF SBI Server terminated")
-	if a.metricsServer != nil {
-		a.metricsServer.Stop()
-		logger.MainLog.Infof("SMF Metrics Server terminated")
-	}
 }
 
 func (a *SmfApp) WaitRoutineStopped() {

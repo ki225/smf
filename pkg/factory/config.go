@@ -95,6 +95,7 @@ type Configuration struct {
 	IdleTimeout          *time.Duration       `yaml:"idleTimeout,omitempty" valid:"optional"`
 	SmfName              string               `yaml:"smfName" valid:"type(string),required"`
 	NfInstanceId         string               `yaml:"nfInstanceId,omitempty" valid:"optional,uuidv4"`
+	SharedNfInstanceId   string               `yaml:"sharedNfInstanceId,omitempty" valid:"optional,uuidv4"`
 	Sbi                  *Sbi                 `yaml:"sbi" valid:"required"`
 	Metrics              *Metrics             `yaml:"metrics,omitempty" valid:"optional"`
 	PFCP                 *PFCP                `yaml:"pfcp" valid:"required"`
@@ -155,6 +156,14 @@ type Logger struct {
 }
 
 func (c *Configuration) validate() (bool, error) {
+	if c.SharedNfInstanceId != "" {
+		if c.PFCP == nil || !c.PFCP.ActiveSetLease {
+			return false, fmt.Errorf("sharedNfInstanceId requires pfcp.activeSetLease")
+		}
+		if err := uuid.Validate(c.SharedNfInstanceId); err != nil {
+			return false, fmt.Errorf("invalid sharedNfInstanceId: %w", err)
+		}
+	}
 	if c.NfInstanceId == "" {
 		c.NfInstanceId = uuid.New().String()
 	}
@@ -333,6 +342,10 @@ func (c *Config) GetNfHeartBeatTimer() int32 {
 func (c *Config) GetNfInstanceId() string {
 	c.RLock()
 	defer c.RUnlock()
+
+	if c.Configuration.SharedNfInstanceId != "" {
+		return c.Configuration.SharedNfInstanceId
+	}
 
 	var nfInstanceId string
 
