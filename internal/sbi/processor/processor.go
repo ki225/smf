@@ -57,6 +57,11 @@ func (p *Processor) usesActiveSetLease() bool {
 	return config != nil && config.ActiveSetLease
 }
 
+func (p *Processor) usesSharedN4VIP() bool {
+	return p.takeoverSet != "" && p.usesActiveSetLease() &&
+		p.Config().Configuration.PFCP.SharedN4VIPInterface != ""
+}
+
 func (p *Processor) canMutateSession() bool {
 	role, ok := p.ProcessorSmf.(interface{ SMFSetActive() bool })
 	return !ok || role.SMFSetActive()

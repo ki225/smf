@@ -101,6 +101,60 @@ func (s *mongoSMContextStore) findReportContext(set string, keys []string) (smCo
 	return doc, cursor.Err()
 }
 
+// The UPF still sends ordinary reports to the shared VIP and uses the previous
+// CP SEID until it receives a Session Modification from the replacement SMF.
+func (p *Processor) handleReportAtSharedVIP(
+	request *message.SessionReportRequest, remote *net.UDPAddr,
+) (uint8, uint64, []*ie.IE) {
+	upf := associatedReportUPF(remote)
+	if upf == "" {
+		return ie.CauseNoEstablishedPFCPAssociation, 0, nil
+	}
+	key := reportIdentityKey(upf, smf_context.GetSelf().ExternalIP(), request.SEID())
+	if key == "" {
+		return ie.CauseSessionContextNotFound, 0, nil
+	}
+	if cause, ies := validateSessionReportIEs(request); cause != ie.CauseRequestAccepted {
+		return cause, 0, ies
+	}
+	store, ok := p.smContextStore.(*mongoSMContextStore)
+	if !ok {
+		return ie.CauseSystemFailure, 0, nil
+	}
+	doc, err := store.findReportContext(p.takeoverSet, []string{key})
+	if errors.Is(err, ErrSMContextNotFound) {
+		return ie.CauseSessionContextNotFound, 0, nil
+	}
+	if err != nil {
+		logger.PfcpLog.Warnf("Look up PFCP Session Report at the shared VIP: %v", err)
+		return ie.CauseSystemFailure, 0, nil
+	}
+	snapshot, err := doc.snapshot(doc.Ref)
+	if err != nil {
+		return ie.CauseSystemFailure, 0, nil
+	}
+	session, found := snapshot.PFCPSessions[upf]
+	if !found || session.RemoteSEID == 0 {
+		return ie.CauseSessionContextNotFound, 0, nil
+	}
+	// A report at the original address does not show that its former owner is
+	// unavailable. Keep the normal ownership and recovery-generation checks.
+	sm, err := p.lookupOrTakeoverSMContext(snapshot.Ref)
+	if errors.Is(err, ErrSMContextNotFound) {
+		return ie.CauseSessionContextNotFound, 0, nil
+	}
+	if err != nil || sm == nil {
+		return ie.CauseSystemFailure, session.RemoteSEID, nil
+	}
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	current := sm.PFCPContext[upf]
+	if current == nil || current.RemoteSEID != session.RemoteSEID {
+		return ie.CauseSystemFailure, session.RemoteSEID, nil
+	}
+	return p.processSessionReportLocked(sm, request, current.LocalSEID, remote)
+}
+
 // TS 29.244 5.22.3 (5): the receiving SMF takes control of a rerouted
 // session identified by its old CP F-SEID, or redirects to another SMF in the set.
 func (p *Processor) handleReroutedSessionReport(
