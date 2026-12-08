@@ -243,6 +243,13 @@ func (a *SmfApp) Start() {
 		if err := a.setLease.run(a.ctx, func(leaderCtx context.Context) {
 			stop := context.AfterFunc(leaderCtx, a.cancel)
 			defer stop()
+			pfcp := a.cfg.Configuration.PFCP
+			if pfcp.SharedN4VIPInterface != "" {
+				if !waitForN4VIP(a.ctx, pfcp.SharedN4VIPInterface, pfcp.ListenAddr) {
+					return
+				}
+				go a.monitorN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr)
+			}
 			a.startActive()
 		}); err != nil {
 			logger.MainLog.Errorf("SMF Set leader election: %v", err)
