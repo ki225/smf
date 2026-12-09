@@ -401,6 +401,8 @@ type PFCP struct {
 	SSETStandby       bool     `yaml:"ssetStandby,omitempty"`
 	SSETPeerAddresses []string `yaml:"ssetPeerAddresses,omitempty"`
 	ActiveSetLease    bool     `yaml:"activeSetLease,omitempty"`
+	// SharedN4VIPInterface is the interface where the VIP owner installs ListenAddr.
+	SharedN4VIPInterface string `yaml:"sharedN4VIPInterface,omitempty"`
 	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
 	TakeoverEnterpriseID          uint16 `yaml:"takeoverEnterpriseId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
@@ -465,6 +467,16 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.SharedN4VIPInterface != "" {
+		if !p.ActiveSetLease || len(p.SSETPeerAddresses) != 0 {
+			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires activeSetLease without alternative SMF addresses")
+		}
+		ip := net.ParseIP(p.ListenAddr)
+		if ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
+			!ip.Equal(net.ParseIP(p.ExternalAddr)) {
+			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires the same IPv4 VIP in listenAddr and externalAddr")
+		}
+	}
 	if p.ActiveSetLease && (!p.UsesSSET() || p.SSETStandby) {
 		return false, fmt.Errorf("pfcp.activeSetLease requires associationMode: sset with no static ssetStandby role")
 	}
