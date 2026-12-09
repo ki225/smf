@@ -132,7 +132,7 @@ func NewApp(
 	}
 
 	if pfcp := cfg.Configuration.PFCP; pfcp != nil && pfcp.ActiveSetLease {
-		smf.setLease, err = newActiveSetLease(pfcp.SMFSetID)
+		smf.setLease, err = newActiveSetLease(pfcp)
 		if err == nil && len(smf.smfCtx.UserPlaneInformation.UPFs) == 0 {
 			err = fmt.Errorf("pfcp.activeSetLease requires a configured UPF")
 		}

@@ -17,25 +17,22 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
 	smf_context "github.com/free5gc/smf/internal/context"
-)
-
-const (
-	setLeaseDuration = 15 * time.Second
-	setRenewDeadline = 10 * time.Second
-	setRetryPeriod   = 2 * time.Second
+	"github.com/free5gc/smf/pkg/factory"
 )
 
 type activeSetLease struct {
 	resourcelock.Interface
+	timers     factory.ActiveSetTimers
 	validUntil atomic.Pointer[time.Time]
 }
 
-func newActiveSetLease(setID string) (*activeSetLease, error) {
+func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		return nil, fmt.Errorf("configure in-cluster SMF Set Lease: %w", err)
 	}
-	config.Timeout = setRetryPeriod
+	timers := pfcp.SetLeaseTimers()
+	config.Timeout = timers.RetryPeriod
 	client, err := coordination.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("create SMF Set Lease client: %w", err)
@@ -48,8 +45,8 @@ func newActiveSetLease(setID string) (*activeSetLease, error) {
 	if err != nil {
 		return nil, fmt.Errorf("identify SMF Set participant: %w", err)
 	}
-	return &activeSetLease{Interface: &resourcelock.LeaseLock{
-		LeaseMeta:  metav1.ObjectMeta{Namespace: strings.TrimSpace(string(namespace)), Name: activeSetLeaseName(setID)},
+	return &activeSetLease{timers: timers, Interface: &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Namespace: strings.TrimSpace(string(namespace)), Name: activeSetLeaseName(pfcp.SMFSetID)},
 		Client:     client,
 		LockConfig: resourcelock.ResourceLockConfig{Identity: pod + "/" + uuid.NewString()},
 	}}, nil
@@ -81,7 +78,7 @@ func (l *activeSetLease) Update(ctx context.Context, record resourcelock.LeaderE
 func (l *activeSetLease) recordRenewal(started time.Time) {
 	// Expire local I/O permission before another candidate can take the Lease,
 	// even if this process resumes from a pause before the election loop runs.
-	until := started.Add(setRenewDeadline)
+	until := started.Add(l.timers.RenewDeadline)
 	l.validUntil.Store(&until)
 }
 
@@ -91,7 +88,7 @@ func (l *activeSetLease) run(ctx context.Context, runActive func(context.Context
 	acquired := make(chan context.Context, 1)
 	done := make(chan struct{})
 	elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
-		Lock: l, LeaseDuration: setLeaseDuration, RenewDeadline: setRenewDeadline, RetryPeriod: setRetryPeriod,
+		Lock: l, LeaseDuration: l.timers.LeaseDuration, RenewDeadline: l.timers.RenewDeadline, RetryPeriod: l.timers.RetryPeriod,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(ctx context.Context) { acquired <- ctx },
 			OnStoppedLeading: func() { l.validUntil.Store(nil) },
