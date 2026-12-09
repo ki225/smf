@@ -410,10 +410,11 @@ type PFCP struct {
 	// SMFSetID enables N4 takeover between members using a shared context store.
 	SMFSetID string `yaml:"smfSetId,omitempty" valid:"optional"`
 	// An omitted association mode preserves the existing MPAS behavior.
-	AssociationMode   string   `yaml:"associationMode,omitempty"`
-	SSETStandby       bool     `yaml:"ssetStandby,omitempty"`
-	SSETPeerAddresses []string `yaml:"ssetPeerAddresses,omitempty"`
-	ActiveSetLease    bool     `yaml:"activeSetLease,omitempty"`
+	AssociationMode   string           `yaml:"associationMode,omitempty"`
+	SSETStandby       bool             `yaml:"ssetStandby,omitempty"`
+	SSETPeerAddresses []string         `yaml:"ssetPeerAddresses,omitempty"`
+	ActiveSetLease    bool             `yaml:"activeSetLease,omitempty"`
+	ActiveSetTimers   *ActiveSetTimers `yaml:"activeSetTimers,omitempty" valid:"-"`
 	// SharedN4VIPInterface is the interface where the VIP owner installs ListenAddr.
 	SharedN4VIPInterface string `yaml:"sharedN4VIPInterface,omitempty"`
 	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
@@ -424,6 +425,19 @@ type PFCP struct {
 	AssocFailAlertInterval time.Duration `yaml:"assocFailAlertInterval,omitempty" valid:"type(time.Duration),optional"`
 	AssocFailRetryInterval time.Duration `yaml:"assocFailRetryInterval,omitempty" valid:"type(time.Duration),optional"`
 	HeartbeatInterval      time.Duration `yaml:"heartbeatInterval,omitempty" valid:"type(time.Duration),optional"`
+}
+
+type ActiveSetTimers struct {
+	LeaseDuration time.Duration `yaml:"leaseDuration"`
+	RenewDeadline time.Duration `yaml:"renewDeadline"`
+	RetryPeriod   time.Duration `yaml:"retryPeriod"`
+}
+
+func (p *PFCP) SetLeaseTimers() ActiveSetTimers {
+	if p.ActiveSetTimers != nil {
+		return *p.ActiveSetTimers
+	}
+	return ActiveSetTimers{LeaseDuration: 15 * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}
 }
 
 func (p *PFCP) UsesSSET() bool {
@@ -480,6 +494,14 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.ActiveSetTimers != nil {
+		timers := p.SetLeaseTimers()
+		if !p.ActiveSetLease || timers.LeaseDuration < time.Second || timers.LeaseDuration%time.Second != 0 ||
+			timers.LeaseDuration > (1<<31-1)*time.Second || timers.LeaseDuration <= timers.RenewDeadline ||
+			timers.RetryPeriod <= 0 || float64(timers.RenewDeadline) <= 1.2*float64(timers.RetryPeriod) {
+			return false, fmt.Errorf("pfcp.activeSetTimers requires activeSetLease, a whole-second leaseDuration greater than renewDeadline, and renewDeadline greater than 1.2 times a positive retryPeriod")
+		}
+	}
 	if p.SharedN4VIPInterface != "" {
 		if !p.ActiveSetLease || len(p.SSETPeerAddresses) != 0 {
 			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires activeSetLease without alternative SMF addresses")

@@ -57,6 +57,9 @@ func (p *Processor) handleLocalSessionReport(
 		smContext = smf_context.GetSMContextBySEID(localSEID)
 	}
 	if smContext == nil {
+		if p.usesSharedN4VIP() {
+			return p.handleReportAtSharedVIP(request, remote)
+		}
 		// TS 29.244 5.8.3: a report from a UPF without an established PFCP
 		// association is rejected with "No established PFCP Association".
 		// Another source keeps "Session context not found": it may be an

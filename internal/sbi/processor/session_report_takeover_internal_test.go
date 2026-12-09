@@ -27,12 +27,16 @@ func (a reportTakeoverTestApp) Config() *factory.Config { return a.config }
 func TestMongoReroutedReportTakesOverFromLiveOwnerAndRedirectsWhileBusy(t *testing.T) {
 	for _, mode := range []string{"mpas", "sset"} {
 		t.Run(mode, func(t *testing.T) {
-			checkMongoReroutedReportTakeover(t, mode)
+			checkMongoReportTakeover(t, mode, false)
 		})
 	}
 }
 
-func checkMongoReroutedReportTakeover(t *testing.T, mode string) {
+func TestMongoReportAtSharedVIPRecoversOrdinaryReport(t *testing.T) {
+	checkMongoReportTakeover(t, "sset", true)
+}
+
+func checkMongoReportTakeover(t *testing.T, mode string, sharedVIP bool) {
 	t.Helper()
 	const set, upf, oldCP = "test.smfset.example.org", "192.0.2.58", "192.0.2.10"
 	b, c := &Processor{takeoverSet: set}, &Processor{takeoverSet: set}
@@ -56,6 +60,12 @@ func checkMongoReroutedReportTakeover(t *testing.T, mode string) {
 	pfcpConfig := *configuration.PFCP
 	pfcpConfig.AssociationMode = mode
 	pfcpConfig.SMFSetID = set
+	if sharedVIP {
+		pfcpConfig.ListenAddr = oldCP
+		pfcpConfig.ExternalAddr = oldCP
+		pfcpConfig.ActiveSetLease = true
+		pfcpConfig.SharedN4VIPInterface = "n4"
+	}
 	configuration.PFCP = &pfcpConfig
 	configuration.SNssaiInfo = []*factory.SnssaiInfoItem{{
 		SNssai: snapshot.SNSSAI, DnnInfos: []*factory.SnssaiDnnInfoItem{{Dnn: snapshot.DNN}},
@@ -87,6 +97,31 @@ func checkMongoReroutedReportTakeover(t *testing.T, mode string) {
 		require.NoError(t, err)
 	})
 	peer := &net.UDPAddr{IP: net.ParseIP(upf), Port: 8805}
+	if sharedVIP {
+		request := message.NewSessionReportRequest(0, 0, old.LocalSEID, 1, 0,
+			ie.NewReportType(0, 0, 0, 1), ie.NewDownlinkDataReport(ie.NewPDRID(1)))
+		_, err := store.collection.UpdateOne(t.Context(), ownership.filter(ref), bson.M{"$unset": bson.M{"operation": ""}})
+		require.NoError(t, err)
+		cause, seid, _ := b.HandleSessionReportRequestWithIEs(request, peer)
+		require.Equal(t, ie.CauseSystemFailure, cause, "the report cannot bypass a live owner")
+		require.Equal(t, old.RemoteSEID, seid)
+		require.Empty(t, fixture.pfcp.requests)
+		_, err = store.takeoverOwners().UpdateOne(t.Context(), bson.M{"_id": aOwner},
+			bson.M{"$set": bson.M{"seen": time.Now().Add(-time.Minute)}})
+		require.NoError(t, err)
+		cause, seid, ies := b.HandleSessionReportRequestWithIEs(request, peer)
+		require.Equal(t, ie.CauseRequestAccepted, cause)
+		require.Equal(t, old.RemoteSEID, seid)
+		require.Empty(t, ies)
+		require.Len(t, fixture.pfcp.requests, 1)
+		transfer := <-fixture.pfcp.requests
+		require.Equal(t, old.RemoteSEID, transfer.SEID())
+		require.Nil(t, transfer.NodeID)
+		cp, err := transfer.CPFSEID.FSEID()
+		require.NoError(t, err)
+		require.True(t, cp.IPv4Address.Equal(net.ParseIP(oldCP)))
+		return
+	}
 	request := message.NewSessionReportRequest(0, 0, 0, 1, 0,
 		ie.NewFSEID(old.LocalSEID, old.CPAddress.To4(), nil), ie.NewReportType(0, 0, 0, 1),
 		ie.NewDownlinkDataReport(ie.NewPDRID(1)))

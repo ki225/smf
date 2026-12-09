@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/free5gc/smf/pkg/factory"
 	"github.com/stretchr/testify/require"
 	coordapi "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ func TestSetLeadershipChangesHandsWithoutConcurrentActivePods(t *testing.T) {
 	require.NoError(t, err)
 
 	const setID = "setha.smfset.example.org"
+	timers := factory.ActiveSetTimers{LeaseDuration: 2 * time.Second, RenewDeadline: time.Second, RetryPeriod: 100 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	started := make(chan string, 2)
@@ -34,7 +36,7 @@ func TestSetLeadershipChangesHandsWithoutConcurrentActivePods(t *testing.T) {
 	participants := make(map[string]*SmfApp)
 	start := func(pod string) {
 		podCtx, stop := context.WithCancel(ctx)
-		lease := &activeSetLease{Interface: &resourcelock.LeaseLock{
+		lease := &activeSetLease{timers: timers, Interface: &resourcelock.LeaseLock{
 			LeaseMeta: metav1.ObjectMeta{Namespace: "free5gc", Name: activeSetLeaseName(setID)},
 			Client:    client, LockConfig: resourcelock.ResourceLockConfig{Identity: pod},
 		}}
@@ -66,7 +68,7 @@ func TestSetLeadershipChangesHandsWithoutConcurrentActivePods(t *testing.T) {
 	select {
 	case pod := <-started:
 		t.Fatalf("%s became Active while %s still held the Lease", pod, winner)
-	case <-time.After(setRetryPeriod):
+	case <-time.After(timers.RetryPeriod):
 	}
 
 	participants[winner].cancel()
@@ -80,7 +82,7 @@ func TestSetLeadershipChangesHandsWithoutConcurrentActivePods(t *testing.T) {
 	select {
 	case pod := <-started:
 		t.Fatalf("%s became Active while %s still held the Lease", pod, successor)
-	case <-time.After(setRetryPeriod):
+	case <-time.After(timers.RetryPeriod):
 	}
 	require.False(t, participants[restarted].SMFSetActive())
 	require.True(t, participants[successor].SMFSetActive())
@@ -91,12 +93,12 @@ func TestSetLeadershipChangesHandsWithoutConcurrentActivePods(t *testing.T) {
 }
 
 func TestSetLeadershipExpiresLocallyWithoutRenewal(t *testing.T) {
-	lease := &activeSetLease{}
+	lease := &activeSetLease{timers: (&factory.PFCP{}).SetLeaseTimers()}
 	smf := &SmfApp{ctx: t.Context(), setLease: lease}
 	require.False(t, smf.SMFSetActive())
 	lease.recordRenewal(time.Now())
 	require.True(t, smf.SMFSetActive())
-	lease.recordRenewal(time.Now().Add(-setRenewDeadline))
+	lease.recordRenewal(time.Now().Add(-lease.timers.RenewDeadline))
 	require.False(t, smf.SMFSetActive())
 }
 
