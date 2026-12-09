@@ -249,50 +249,16 @@ func TestModifyIndicationReleasingSplitIsConfirmed(t *testing.T) {
 	require.Equal(t, smf_context.Active, e.sm.State())
 }
 
-// newModIndSplitTestEnv builds an Active session from real PCC rules, the
-// default rule and a non-default QoS flow (QFI 2), on a user-plane topology,
-// installed in the UPF as establishment did.
-func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
-	t.Helper()
-	const upfAddr = "192.0.2.58"
-	config := &factory.Config{
-		Info: &factory.Info{Description: "Modify Indication split regression"},
-		Configuration: &factory.Configuration{
-			Sbi:  &factory.Sbi{},
-			PFCP: &factory.PFCP{ExternalAddr: modIndTestCPNodeID, NodeID: modIndTestCPNodeID},
-			UserPlaneInformation: factory.UserPlaneInformation{
-				UPNodes: map[string]*factory.UPNode{
-					"SplitGNB": {Type: "AN"},
-					"SplitUPF": {
-						Type: "UPF", NodeID: upfAddr, Addr: upfAddr,
-						SNssaiInfos: []*factory.SnssaiUpfInfoItem{{
-							SNssai: &models.Snssai{Sst: 1, Sd: "010203"},
-							DnnUpfInfoList: []*factory.DnnUpfInfoItem{{
-								Dnn: modIndTestDNN, Pools: []*factory.UEIPPool{{Cidr: "10.62.0.0/16"}},
-							}},
-						}},
-						InterfaceUpfInfoList: []*factory.InterfaceUpfInfoItem{{
-							InterfaceType: "N3", Endpoints: []string{upfAddr}, NetworkInstances: []string{modIndTestDNN},
-						}},
-					},
-				},
-				Links: []*factory.UPLink{{A: "SplitGNB", B: "SplitUPF"}},
-			},
-		},
-	}
-	require.NoError(t, smf_context.InitSmfContext(config))
-	oldConfig := factory.SmfConfig
-	factory.SmfConfig = config
-	t.Cleanup(func() { factory.SmfConfig = oldConfig })
-	for _, node := range smf_context.GetUserPlaneInformation().UPFs {
-		node.UPF.EstablishAssociation(context.Background())
-		t.Cleanup(node.UPF.CancelAssociation)
-	}
+const modIndSplitUPFAddr = "192.0.2.58"
 
-	sm := smf_context.NewSMContext("imsi-208930000000257", 6)
+// newModIndSplitSession adds one Active session with real PCC rules to the
+// current user plane; each call allocates its own UE IP, TEIDs and rule IDs.
+func newModIndSplitSession(t *testing.T, supi string, pduID int32, remoteSEID uint64) *smf_context.SMContext {
+	t.Helper()
+	sm := smf_context.NewSMContext(supi, pduID)
 	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
 	sm.Smf_PDUSess_SmContextCreateData = &models.Smf_PDUSess_SmContextCreateData{
-		Supi: "imsi-208930000000257", PduSessionId: 6, Dnn: modIndTestDNN,
+		Supi: supi, PduSessionId: pduID, Dnn: modIndTestDNN,
 		SNssai: &models.Snssai{Sst: 1, Sd: "010203"},
 	}
 	sm.SelectedPDUSessionType = 1 // IPv4
@@ -332,8 +298,52 @@ func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
 	}))
 	require.NoError(t, sm.SelectDefaultDataPath())
 	sm.Tunnel.UpdateANInformation(net.ParseIP("10.100.0.5").To4(), 0x42)
-	sm.PFCPContext[upfAddr].RemoteSEID = 0x258
+	sm.PFCPContext[modIndSplitUPFAddr].RemoteSEID = remoteSEID
 	sm.SetState(smf_context.Active)
+	return sm
+}
+
+// newModIndSplitTestEnv builds an Active session from real PCC rules, the
+// default rule and a non-default QoS flow (QFI 2), on a user-plane topology,
+// installed in the UPF as establishment did.
+func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
+	t.Helper()
+	const upfAddr = modIndSplitUPFAddr
+	config := &factory.Config{
+		Info: &factory.Info{Description: "Modify Indication split regression"},
+		Configuration: &factory.Configuration{
+			Sbi:  &factory.Sbi{},
+			PFCP: &factory.PFCP{ExternalAddr: modIndTestCPNodeID, NodeID: modIndTestCPNodeID},
+			UserPlaneInformation: factory.UserPlaneInformation{
+				UPNodes: map[string]*factory.UPNode{
+					"SplitGNB": {Type: "AN"},
+					"SplitUPF": {
+						Type: "UPF", NodeID: upfAddr, Addr: upfAddr,
+						SNssaiInfos: []*factory.SnssaiUpfInfoItem{{
+							SNssai: &models.Snssai{Sst: 1, Sd: "010203"},
+							DnnUpfInfoList: []*factory.DnnUpfInfoItem{{
+								Dnn: modIndTestDNN, Pools: []*factory.UEIPPool{{Cidr: "10.62.0.0/16"}},
+							}},
+						}},
+						InterfaceUpfInfoList: []*factory.InterfaceUpfInfoItem{{
+							InterfaceType: "N3", Endpoints: []string{upfAddr}, NetworkInstances: []string{modIndTestDNN},
+						}},
+					},
+				},
+				Links: []*factory.UPLink{{A: "SplitGNB", B: "SplitUPF"}},
+			},
+		},
+	}
+	require.NoError(t, smf_context.InitSmfContext(config))
+	oldConfig := factory.SmfConfig
+	factory.SmfConfig = config
+	t.Cleanup(func() { factory.SmfConfig = oldConfig })
+	for _, node := range smf_context.GetUserPlaneInformation().UPFs {
+		node.UPF.EstablishAssociation(context.Background())
+		t.Cleanup(node.UPF.CancelAssociation)
+	}
+
+	sm := newModIndSplitSession(t, "imsi-208930000000257", 6, 0x258)
 
 	client := &tiPFCPClient{requests: make(chan *message.SessionModificationRequest, 4)}
 	e := &modIndTestEnv{p: newEventExposureProcessor(t), sm: sm, pfcp: client}

@@ -283,3 +283,50 @@ func TestNfHeartBeatTimerRange(t *testing.T) {
 
 // Exercise parsed NF config through the same startup configuration API and
 // generated NRF client used in production. No deployment files are modified.
+
+func TestEagerTakeoverConfigValidation(t *testing.T) {
+	setup := func(p *factory.PFCP) {
+		p.AssociationMode, p.SMFSetID, p.ActiveSetLease = "sset", "smf.set.example.org", true
+	}
+	for _, tc := range []struct {
+		name        string
+		eager       *factory.EagerTakeover
+		mutate      func(*factory.PFCP)
+		wantValid   bool
+		wantWorkers int
+		wantEnabled bool
+	}{
+		{name: "omitted", wantValid: true, wantWorkers: 16},
+		{name: "enabled default", eager: &factory.EagerTakeover{Enabled: true}, mutate: setup,
+			wantValid: true, wantWorkers: 16, wantEnabled: true},
+		{name: "explicit", eager: &factory.EagerTakeover{Enabled: true, Concurrency: 256}, mutate: setup,
+			wantValid: true, wantWorkers: 256, wantEnabled: true},
+		{name: "minimum", eager: &factory.EagerTakeover{Enabled: true, Concurrency: 1}, mutate: setup,
+			wantValid: true, wantWorkers: 1, wantEnabled: true},
+		{name: "disabled ignores set", eager: &factory.EagerTakeover{Concurrency: 8}, wantValid: true, wantWorkers: 8},
+		{name: "too many", eager: &factory.EagerTakeover{Enabled: true, Concurrency: 257}, mutate: setup},
+		{name: "negative", eager: &factory.EagerTakeover{Enabled: true, Concurrency: -1}, mutate: setup},
+		{name: "needs lease and set", eager: &factory.EagerTakeover{Enabled: true}},
+		{name: "needs lease", eager: &factory.EagerTakeover{Enabled: true},
+			mutate: func(p *factory.PFCP) { setup(p); p.ActiveSetLease = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := validConfigWithNupfEeApiRoot("UPF", "")
+			pfcp := config.Configuration.PFCP
+			if tc.mutate != nil {
+				tc.mutate(pfcp)
+			}
+			pfcp.EagerTakeover = tc.eager
+			valid, err := config.Validate()
+			if !tc.wantValid {
+				require.Error(t, err)
+				require.False(t, valid)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, valid)
+			require.Equal(t, tc.wantEnabled, pfcp.EagerTakeoverEnabled())
+			require.Equal(t, tc.wantWorkers, pfcp.EagerTakeoverConcurrency())
+		})
+	}
+}

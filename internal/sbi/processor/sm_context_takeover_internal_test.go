@@ -1,12 +1,17 @@
 package processor
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	smf_context "github.com/free5gc/smf/internal/context"
 )
@@ -163,4 +168,51 @@ func TestMongoInterruptedTakeoverClaims(t *testing.T) {
 			require.Contains(t, persisted.ReportFSEIDs, "upf/10.0.0.1/0000000000000002")
 		})
 	}
+}
+
+func TestMongoLeaseHolderSupersedesLiveOwners(t *testing.T) {
+	set := "test.smfset.example.org"
+	leader, other := &Processor{}, &Processor{}
+	connectOwnershipTestStore(t, leader)
+	connectOwnershipTestStore(t, other)
+	leader.takeoverSet, other.takeoverSet = set, "other.smfset.example.org"
+	store := leader.smContextStore.(*mongoSMContextStore)
+	owners := store.takeoverOwners()
+	previous, foreign := uuid.NewString(), uuid.NewString()
+	for _, owner := range []bson.M{
+		{"_id": previous, "set": set, "seen": time.Now()},
+		{"_id": foreign, "set": other.takeoverSet, "seen": time.Now()},
+		// A former leader marked this SMF while it was standby.
+		{"_id": leader.sessionOwnerID, "set": set, "seen": time.Now(), "supersededBy": previous},
+	} {
+		_, err := owners.InsertOne(t.Context(), owner)
+		require.NoError(t, err)
+	}
+	t.Cleanup(func() {
+		_, err := owners.DeleteMany(context.Background(),
+			bson.M{"_id": bson.M{"$in": []string{previous, foreign, leader.sessionOwnerID}}})
+		require.NoError(t, err)
+	})
+	found := func(filter bson.M) bool {
+		err := owners.FindOne(t.Context(), filter).Err()
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+	require.False(t, found(ownerUnavailable(previous, set)), "a live owner blocks takeover before the Lease term changes")
+	require.True(t, found(ownerLive(previous, set)))
+
+	require.NoError(t, leader.SupersedeSMContextOwners(t.Context()))
+	require.True(t, found(ownerUnavailable(previous, set)), "the new Lease holder need not wait for heartbeat expiry")
+	require.False(t, found(ownerLive(previous, set)))
+	require.True(t, found(ownerLive(leader.sessionOwnerID, set)), "the new holder clears its own mark")
+	require.True(t, found(ownerLive(foreign, other.takeoverSet)), "another SMF Set is unaffected")
+
+	// A stale process that still refreshes its heartbeat stays superseded.
+	_, err := owners.UpdateOne(t.Context(), bson.M{"_id": previous, "set": set},
+		bson.M{"$currentDate": bson.M{"seen": true}}, options.UpdateOne().SetUpsert(true))
+	require.NoError(t, err)
+	require.True(t, found(ownerUnavailable(previous, set)))
 }

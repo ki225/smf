@@ -27,16 +27,22 @@ func (a reportTakeoverTestApp) Config() *factory.Config { return a.config }
 func TestMongoReroutedReportTakesOverFromLiveOwnerAndRedirectsWhileBusy(t *testing.T) {
 	for _, mode := range []string{"mpas", "sset"} {
 		t.Run(mode, func(t *testing.T) {
-			checkMongoReportTakeover(t, mode, false)
+			checkMongoReportTakeover(t, mode, false, false)
 		})
 	}
 }
 
 func TestMongoReportAtSharedVIPRecoversOrdinaryReport(t *testing.T) {
-	checkMongoReportTakeover(t, "sset", true)
+	checkMongoReportTakeover(t, "sset", true, false)
 }
 
-func checkMongoReportTakeover(t *testing.T, mode string, sharedVIP bool) {
+// A new SMF Set Lease holder recovers the session without waiting for the
+// previous owner's heartbeat to expire.
+func TestMongoReportAtSharedVIPRecoversAfterLeaseSupersession(t *testing.T) {
+	checkMongoReportTakeover(t, "sset", true, true)
+}
+
+func checkMongoReportTakeover(t *testing.T, mode string, sharedVIP, supersede bool) {
 	t.Helper()
 	const set, upf, oldCP = "test.smfset.example.org", "192.0.2.58", "192.0.2.10"
 	b, c := &Processor{takeoverSet: set}, &Processor{takeoverSet: set}
@@ -106,9 +112,13 @@ func checkMongoReportTakeover(t *testing.T, mode string, sharedVIP bool) {
 		require.Equal(t, ie.CauseSystemFailure, cause, "the report cannot bypass a live owner")
 		require.Equal(t, old.RemoteSEID, seid)
 		require.Empty(t, fixture.pfcp.requests)
-		_, err = store.takeoverOwners().UpdateOne(t.Context(), bson.M{"_id": aOwner},
-			bson.M{"$set": bson.M{"seen": time.Now().Add(-time.Minute)}})
-		require.NoError(t, err)
+		if supersede {
+			require.NoError(t, b.SupersedeSMContextOwners(t.Context()))
+		} else {
+			_, err = store.takeoverOwners().UpdateOne(t.Context(), bson.M{"_id": aOwner},
+				bson.M{"$set": bson.M{"seen": time.Now().Add(-time.Minute)}})
+			require.NoError(t, err)
+		}
 		cause, seid, ies := b.HandleSessionReportRequestWithIEs(request, peer)
 		require.Equal(t, ie.CauseRequestAccepted, cause)
 		require.Equal(t, old.RemoteSEID, seid)

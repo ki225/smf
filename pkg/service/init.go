@@ -243,6 +243,10 @@ func (a *SmfApp) Start() {
 		if err := a.setLease.run(a.ctx, func(leaderCtx context.Context) {
 			stop := context.AfterFunc(leaderCtx, a.cancel)
 			defer stop()
+			if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
+				// Takeover still works after the owner heartbeat expires.
+				logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
+			}
 			pfcp := a.cfg.Configuration.PFCP
 			if pfcp.SharedN4VIPInterface != "" {
 				if !waitForN4VIP(a.ctx, pfcp.SharedN4VIPInterface, pfcp.ListenAddr) {
@@ -278,6 +282,16 @@ func (a *SmfApp) startActive() {
 	if a.setLease != nil && !a.waitForSetAssociation() {
 		a.WaitRoutineStopped()
 		return
+	}
+
+	if pfcp := a.cfg.Configuration.PFCP; a.setLease != nil && pfcp.EagerTakeoverEnabled() {
+		// Restoring sessions must not delay SBI startup or readiness; the
+		// lazy path stays the fallback for whatever this pass cannot restore.
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.processor.RunEagerTakeover(a.ctx, pfcp.EagerTakeoverConcurrency())
+		}()
 	}
 
 	a.wg.Add(1)

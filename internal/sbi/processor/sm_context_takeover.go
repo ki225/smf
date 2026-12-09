@@ -101,6 +101,51 @@ func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string, e
 	return nil
 }
 
+// SupersedeSMContextOwners runs after this SMF wins the SMF Set Lease. Every
+// other owner identity of the Set predates this Lease term, and its holder
+// has stopped mutating sessions by its renew deadline. Marking those owners
+// superseded lets this SMF take over their sessions without waiting for the
+// owner heartbeat to expire. The mark is permanent because each SMF process
+// uses a new owner identity. The ownership CAS still rejects any session with
+// an in-flight operation.
+func (p *Processor) SupersedeSMContextOwners(ctx context.Context) error {
+	store, ok := p.smContextStore.(*mongoSMContextStore)
+	if !ok || p.takeoverSet == "" {
+		return nil
+	}
+	if !p.canMutateSession() {
+		return ErrSMContextOwnershipLost
+	}
+	owners := store.takeoverOwners()
+	if _, err := owners.UpdateOne(ctx, bson.M{"_id": p.sessionOwnerID, "set": p.takeoverSet},
+		bson.M{"$unset": bson.M{"supersededBy": ""}}); err != nil {
+		return fmt.Errorf("clear own SM context owner supersession: %w", err)
+	}
+	result, err := owners.UpdateMany(ctx, bson.M{
+		"set": p.takeoverSet, "_id": bson.M{"$ne": p.sessionOwnerID}, "supersededBy": bson.M{"$exists": false},
+	}, bson.M{"$set": bson.M{"supersededBy": p.sessionOwnerID}, "$currentDate": bson.M{"supersededAt": true}})
+	if err != nil {
+		return fmt.Errorf("supersede previous SM context owners: %w", err)
+	}
+	logger.PduSessLog.Infof("Superseded %d previous SM context owner(s) of SMF Set %s", result.ModifiedCount, p.takeoverSet)
+	return nil
+}
+
+// ownerUnavailable matches an owner whose heartbeat expired or whose Lease
+// term was superseded by a later SMF Set leader.
+func ownerUnavailable(ownerID, set string) bson.M {
+	return bson.M{"_id": ownerID, "set": set, "$or": bson.A{
+		bson.M{"supersededBy": bson.M{"$exists": true}},
+		bson.M{"$expr": bson.M{"$lt": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}},
+	}}
+}
+
+// ownerLive is the complement of ownerUnavailable for an existing owner.
+func ownerLive(ownerID, set string) bson.M {
+	return bson.M{"_id": ownerID, "set": set, "supersededBy": bson.M{"$exists": false},
+		"$expr": bson.M{"$gte": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
+}
+
 func (p *Processor) lookupOrTakeoverSMContext(ref string) (*smf_context.SMContext, error) {
 	return p.lookupOrTakeoverSMContextForReport(ref, "", nil)
 }
@@ -250,11 +295,10 @@ func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id, upf
 	// the owner's database heartbeat. Only the current identity can authorize
 	// taking over from a live owner. The claim CAS still requires an idle session.
 	reportedCurrent := doc.Operation == "" && matchesCurrentReportIdentity(snapshot.PFCPSessions[upf], upf, reportKeys)
-	// MongoDB timestamps the owner heartbeat and evaluates expiry on the same clock.
+	// MongoDB timestamps the owner heartbeat and evaluates expiry on the same
+	// clock. A later SMF Set leader supersedes the owner without that wait.
 	if doc.OwnerID != "" && !reportedCurrent {
-		expired := bson.M{"_id": doc.OwnerID, "set": p.takeoverSet,
-			"$expr": bson.M{"$lt": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
-		if err := store.takeoverOwners().FindOne(context.Background(), expired).Err(); err != nil {
+		if err := store.takeoverOwners().FindOne(context.Background(), ownerUnavailable(doc.OwnerID, p.takeoverSet)).Err(); err != nil {
 			if errors.Is(err, mongo.ErrNoDocuments) {
 				return nil, errTakeoverUnavailable
 			}
