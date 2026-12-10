@@ -37,6 +37,10 @@ const (
 
 var errTakeoverUnavailable = errors.New("SM context takeover is unavailable")
 
+// errTakeoverOwnerLive is the only unavailable case that can clear with time:
+// the previous owner is neither expired nor superseded yet.
+var errTakeoverOwnerLive = fmt.Errorf("%w: previous owner is live", errTakeoverUnavailable)
+
 type pendingSMContextTakeover struct {
 	sm        *smf_context.SMContext
 	snapshot  *smf_context.SMContextSnapshot
@@ -101,9 +105,10 @@ func (p *Processor) EnableSMContextTakeover(ctx context.Context, setID string, e
 	return nil
 }
 
-// SupersedeSMContextOwners runs after this SMF wins the SMF Set Lease. Every
-// other owner identity of the Set predates this Lease term, and its holder
-// has stopped mutating sessions by its renew deadline. Marking those owners
+// SupersedeSMContextOwners runs after this SMF wins the SMF Set Lease and has
+// been assigned the shared N4 VIP, which the HA controller grants only after
+// confirming that the previous holder stopped or was fenced. Every other owner
+// identity of the Set predates this Lease term. Marking those owners
 // superseded lets this SMF take over their sessions without waiting for the
 // owner heartbeat to expire. The mark is permanent because each SMF process
 // uses a new owner identity. The ownership CAS still rejects any session with
@@ -300,7 +305,7 @@ func (p *Processor) prepareSMContextTakeover(store *mongoSMContextStore, id, upf
 	if doc.OwnerID != "" && !reportedCurrent {
 		if err := store.takeoverOwners().FindOne(context.Background(), ownerUnavailable(doc.OwnerID, p.takeoverSet)).Err(); err != nil {
 			if errors.Is(err, mongo.ErrNoDocuments) {
-				return nil, errTakeoverUnavailable
+				return nil, errTakeoverOwnerLive
 			}
 			return nil, err
 		}

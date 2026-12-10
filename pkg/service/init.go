@@ -243,16 +243,19 @@ func (a *SmfApp) Start() {
 		if err := a.setLease.run(a.ctx, func(leaderCtx context.Context) {
 			stop := context.AfterFunc(leaderCtx, a.cancel)
 			defer stop()
-			if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
-				// Takeover still works after the owner heartbeat expires.
-				logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
-			}
 			pfcp := a.cfg.Configuration.PFCP
 			if pfcp.SharedN4VIPInterface != "" {
 				if !waitForN4VIP(a.ctx, pfcp.SharedN4VIPInterface, pfcp.ListenAddr) {
 					return
 				}
 				go a.monitorN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr)
+				// The HA controller assigns the shared N4 VIP only after it has
+				// confirmed that the previous holder stopped or was fenced. That is
+				// the proof needed to stop waiting for the previous owner heartbeat.
+				// Without a shared VIP, takeover keeps waiting for heartbeat expiry.
+				if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
+					logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
+				}
 			}
 			a.startActive()
 		}); err != nil {

@@ -254,3 +254,83 @@ func TestMongoEagerTakeoverIsNoOpWithoutSet(t *testing.T) {
 	p.RunEagerTakeover(t.Context(), 4)
 	(&Processor{}).RunEagerTakeover(t.Context(), 4)
 }
+
+// A CAS conflict on one session while still the leader must not stop the
+// pass. The session is re-read and taken over at the next generation.
+func TestMongoEagerTakeoverRereadsSessionAfterConcurrentChange(t *testing.T) {
+	env := newEagerTakeoverEnv(t, 3)
+	stale := env.refs[0]
+	id := uuid.MustParse(stale).String()
+	work, err := env.p.prepareSMContextTakeover(env.store, id, "", nil)
+	require.NoError(t, err)
+	env.p.pendingTakeovers.Store(stale, work)
+	// The previous owner changed the session after the read above.
+	_, err = env.store.collection.UpdateOne(t.Context(), bson.M{"_id": id}, bson.M{"$set": bson.M{"generation": 2}})
+	require.NoError(t, err)
+
+	env.p.RunEagerTakeover(t.Context(), 1)
+	env.requireOwner(t, stale, env.p.sessionOwnerID, 3)
+	for _, ref := range env.refs[1:] {
+		env.requireOwner(t, ref, env.p.sessionOwnerID, 2)
+	}
+	env.requireOneModificationEach(t)
+}
+
+// Sessions that cannot become recoverable during this loop are counted at
+// once instead of holding a worker until the owner expiry.
+func TestMongoEagerTakeoverDoesNotWaitForUnrecoverableSessions(t *testing.T) {
+	env := newEagerTakeoverEnv(t, 4)
+	busy := env.refs[:2]
+	for _, ref := range busy {
+		// An operation outside the takeover phases cannot be resumed by a peer.
+		_, err := env.store.collection.UpdateOne(t.Context(), bson.M{"_id": uuid.MustParse(ref).String()},
+			bson.M{"$set": bson.M{"operation": uuid.NewString()}})
+		require.NoError(t, err)
+	}
+	started := time.Now()
+	env.p.RunEagerTakeover(t.Context(), 1)
+	require.Less(t, time.Since(started), 2*time.Second)
+	for _, ref := range busy {
+		owner, err := env.p.ReadSMContextOwner(t.Context(), ref)
+		require.NoError(t, err)
+		require.Equal(t, SMContextOwner{ID: env.oldID, Generation: 1, Busy: true}, owner)
+	}
+	for _, ref := range env.refs[2:] {
+		env.requireOwner(t, ref, env.p.sessionOwnerID, 2)
+	}
+}
+
+// A session whose owner is still live is deferred, not retried in place, and
+// is taken over by a later pass once that owner becomes unavailable.
+func TestMongoEagerTakeoverRetriesLiveOwnerInLaterPass(t *testing.T) {
+	env := newEagerTakeoverEnv(t, 3)
+	live, liveID := env.refs[0], uuid.NewString()
+	owners := env.store.takeoverOwners()
+	_, err := owners.InsertOne(t.Context(), bson.M{"_id": liveID, "set": env.p.takeoverSet, "seen": time.Now()})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := owners.DeleteOne(context.Background(), bson.M{"_id": liveID})
+		require.NoError(t, err)
+	})
+	_, err = env.store.collection.UpdateOne(t.Context(), bson.M{"_id": uuid.MustParse(live).String()},
+		bson.M{"$set": bson.M{"ownerId": liveID}})
+	require.NoError(t, err)
+	var others atomic.Int64
+	env.pfcp.onSend = func() { others.Add(1) }
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		// The other sessions were restored in the first pass, before this.
+		require.EqualValues(t, 2, others.Load())
+		_, err := owners.UpdateOne(context.Background(), bson.M{"_id": liveID},
+			bson.M{"$set": bson.M{"seen": time.Now().Add(-time.Minute)}})
+		require.NoError(t, err)
+	}()
+
+	started := time.Now()
+	env.p.RunEagerTakeover(t.Context(), 2)
+	require.Less(t, time.Since(started), 3*time.Second)
+	for _, ref := range env.refs {
+		env.requireOwner(t, ref, env.p.sessionOwnerID, 2)
+	}
+	env.requireOneModificationEach(t)
+}
