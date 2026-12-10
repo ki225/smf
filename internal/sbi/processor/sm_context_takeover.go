@@ -450,9 +450,7 @@ func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendin
 		}
 		ies = append(ies, nodeID)
 	}
-	if p.takeoverEnterpriseID != 0 {
-		ies = append(ies, newTakeoverGenerationIE(p.takeoverEnterpriseID, sm.OwnershipGeneration))
-	}
+	ies = append(ies, p.sessionGenerationIEs(sm)...)
 	req := message.NewSessionModificationRequest(0, 0, session.RemoteSEID, 0, 0, ies...)
 	if err := p.beginTakeoverSend(store, sm, reportIdentityKey(nodeIP.String(), addr, session.LocalSEID)); err != nil {
 		return 0, false, err

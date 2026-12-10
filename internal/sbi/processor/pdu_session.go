@@ -339,6 +339,8 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
+	// With MongoDB, persist generation 1 before N4 establishment so the UPF starts
+	// with the same fence. Without persistence, generation stays zero and the IE is omitted.
 	if !p.persistNewSMContext(c, smContext) {
 		return
 	}
