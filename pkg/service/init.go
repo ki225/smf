@@ -249,6 +249,13 @@ func (a *SmfApp) Start() {
 					return
 				}
 				go a.monitorN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr)
+				// The HA controller assigns the shared N4 VIP only after it has
+				// confirmed that the previous holder stopped or was fenced. That is
+				// the proof needed to stop waiting for the previous owner heartbeat.
+				// Without a shared VIP, takeover keeps waiting for heartbeat expiry.
+				if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
+					logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
+				}
 			}
 			a.startActive()
 		}); err != nil {
@@ -278,6 +285,16 @@ func (a *SmfApp) startActive() {
 	if a.setLease != nil && !a.waitForSetAssociation() {
 		a.WaitRoutineStopped()
 		return
+	}
+
+	if pfcp := a.cfg.Configuration.PFCP; a.setLease != nil && pfcp.EagerTakeoverEnabled() {
+		// Restoring sessions must not delay SBI startup or readiness; the
+		// lazy path stays the fallback for whatever this pass cannot restore.
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.processor.RunEagerTakeover(a.ctx, pfcp.EagerTakeoverConcurrency())
+		}()
 	}
 
 	a.wg.Add(1)

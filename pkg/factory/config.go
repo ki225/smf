@@ -415,6 +415,8 @@ type PFCP struct {
 	SSETPeerAddresses []string         `yaml:"ssetPeerAddresses,omitempty"`
 	ActiveSetLease    bool             `yaml:"activeSetLease,omitempty"`
 	ActiveSetTimers   *ActiveSetTimers `yaml:"activeSetTimers,omitempty" valid:"-"`
+	// EagerTakeover restores the previous active SMF's sessions right after promotion.
+	EagerTakeover *EagerTakeover `yaml:"eagerTakeover,omitempty" valid:"-"`
 	// SharedN4VIPInterface is the interface where the VIP owner installs ListenAddr.
 	SharedN4VIPInterface string `yaml:"sharedN4VIPInterface,omitempty"`
 	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
@@ -431,6 +433,31 @@ type ActiveSetTimers struct {
 	LeaseDuration time.Duration `yaml:"leaseDuration"`
 	RenewDeadline time.Duration `yaml:"renewDeadline"`
 	RetryPeriod   time.Duration `yaml:"retryPeriod"`
+}
+
+// EagerTakeover opts in to bulk SM context takeover after SMF Set promotion.
+type EagerTakeover struct {
+	Enabled bool `yaml:"enabled"`
+	// Concurrency bounds simultaneous takeovers; zero selects the default.
+	Concurrency int `yaml:"concurrency,omitempty"`
+}
+
+const (
+	EagerTakeoverDefaultConcurrency = 16
+	EagerTakeoverMaxConcurrency     = 256
+)
+
+// EagerTakeoverEnabled reports whether the promoted SMF restores sessions in bulk.
+func (p *PFCP) EagerTakeoverEnabled() bool {
+	return p != nil && p.EagerTakeover != nil && p.EagerTakeover.Enabled
+}
+
+// EagerTakeoverConcurrency returns the configured worker count or the default.
+func (p *PFCP) EagerTakeoverConcurrency() int {
+	if p == nil || p.EagerTakeover == nil || p.EagerTakeover.Concurrency == 0 {
+		return EagerTakeoverDefaultConcurrency
+	}
+	return p.EagerTakeover.Concurrency
 }
 
 func (p *PFCP) SetLeaseTimers() ActiveSetTimers {
@@ -500,6 +527,15 @@ func (p *PFCP) validate() (bool, error) {
 			timers.LeaseDuration > (1<<31-1)*time.Second || timers.LeaseDuration <= timers.RenewDeadline ||
 			timers.RetryPeriod <= 0 || float64(timers.RenewDeadline) <= 1.2*float64(timers.RetryPeriod) {
 			return false, fmt.Errorf("pfcp.activeSetTimers requires activeSetLease, a whole-second leaseDuration greater than renewDeadline, and renewDeadline greater than 1.2 times a positive retryPeriod")
+		}
+	}
+	if e := p.EagerTakeover; e != nil {
+		if e.Concurrency < 0 || e.Concurrency > EagerTakeoverMaxConcurrency {
+			return false, fmt.Errorf("pfcp.eagerTakeover.concurrency must be between 1 and %d when set",
+				EagerTakeoverMaxConcurrency)
+		}
+		if e.Enabled && (!p.ActiveSetLease || p.SMFSetID == "") {
+			return false, fmt.Errorf("pfcp.eagerTakeover requires activeSetLease and pfcp.smfSetId")
 		}
 	}
 	if p.SharedN4VIPInterface != "" {

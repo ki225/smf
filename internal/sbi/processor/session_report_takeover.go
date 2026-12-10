@@ -257,9 +257,7 @@ func (p *Processor) reportRedirect(
 		target.Equal(smf_context.GetSelf().ExternalIP()) {
 		return nil, nil
 	}
-	live := bson.M{"_id": doc.OwnerID, "set": p.takeoverSet,
-		"$expr": bson.M{"$gte": bson.A{"$seen", bson.M{"$subtract": bson.A{"$$NOW", takeoverOwnerExpiry.Milliseconds()}}}}}
-	if err := store.takeoverOwners().FindOne(context.Background(), live).Err(); err != nil {
+	if err := store.takeoverOwners().FindOne(context.Background(), ownerLive(doc.OwnerID, p.takeoverSet)).Err(); err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, nil
 		}
