@@ -21,7 +21,7 @@ const (
 )
 
 func (p *Processor) requestSessionDeletion(
-	ctx context.Context, upf *smf_context.UPF, localSEID, remoteSEID uint64,
+	ctx context.Context, upf *smf_context.UPF, sm *smf_context.SMContext, localSEID, remoteSEID uint64,
 ) (*message.SessionDeletionResponse, error) {
 	client, ok := p.getActivePFCPClient().(SessionDeletionPFCPClient)
 	if !ok {
@@ -36,19 +36,21 @@ func (p *Processor) requestSessionDeletion(
 	defer cancel()
 	stop := context.AfterFunc(associationContext, cancel)
 	defer stop()
-	return sendSessionDeletion(ctx, client, peer, localSEID, remoteSEID, pfcpDeletionRetryDelay)
+	return sendSessionDeletion(ctx, client, peer, localSEID, remoteSEID, pfcpDeletionRetryDelay,
+		p.sessionGenerationIEs(sm)...)
 }
 
 func sendSessionDeletion(
 	ctx context.Context, client SessionDeletionPFCPClient, peer *net.UDPAddr,
 	localSEID, remoteSEID uint64, retryDelay time.Duration,
+	fields ...*ie.IE,
 ) (*message.SessionDeletionResponse, error) {
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		// Each attempt gets a new sequence from the PFCP transaction layer.
-		request := message.NewSessionDeletionRequest(0, 0, remoteSEID, 0, 0)
+		request := message.NewSessionDeletionRequest(0, 0, remoteSEID, 0, 0, fields...)
 		response, err := client.SendSessionDeletionRequest(ctx, request, peer, localSEID)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr

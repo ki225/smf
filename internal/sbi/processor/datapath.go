@@ -269,6 +269,7 @@ func (p *Processor) establishPfcpSession(
 		return
 	}
 
+	request.IEs = append(request.IEs, p.sessionGenerationIEs(smContext)...)
 	client, ok := p.getActivePFCPClient().(SessionEstablishmentPFCPClient)
 	if !ok {
 		fail(fmt.Errorf("go-pfcp Session Establishment client is not configured"))
@@ -497,7 +498,7 @@ func (p *Processor) rollbackEstablishedPfcpSessions(
 			resultCh <- rollbackResult{
 				target: target,
 				err: p.deleteEstablishedPfcpSession(
-					target.upf, target.sessionContext.LocalSEID, target.remoteSEID,
+					target.upf, smContext, target.sessionContext.LocalSEID, target.remoteSEID,
 				),
 			}
 		}()
@@ -519,6 +520,7 @@ func (p *Processor) rollbackEstablishedPfcpSessions(
 
 func (p *Processor) deleteEstablishedPfcpSession(
 	upf *smf_context.UPF,
+	smContext *smf_context.SMContext,
 	localSEID uint64,
 	remoteSEID uint64,
 ) error {
@@ -526,7 +528,7 @@ func (p *Processor) deleteEstablishedPfcpSession(
 	if err != nil {
 		return err
 	}
-	_, err = p.requestSessionDeletion(associationContext, upf, localSEID, remoteSEID)
+	_, err = p.requestSessionDeletion(associationContext, upf, smContext, localSEID, remoteSEID)
 	return err
 }
 
@@ -556,6 +558,7 @@ func (p *Processor) sendSessionModificationRequest(
 	if err != nil {
 		return nil, fmt.Errorf("build PFCP Session Modification Request: %w", err)
 	}
+	request.IEs = append(request.IEs, p.sessionGenerationIEs(smContext)...)
 	client, ok := p.getActivePFCPClient().(SessionModificationPFCPClient)
 	if !ok {
 		return nil, fmt.Errorf("go-pfcp Session Modification client is not configured")
@@ -1022,7 +1025,7 @@ func (p *Processor) deletePfcpSession(
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseSuccess}
 		return
 	}
-	response, err := p.requestSessionDeletion(associationContext, upf, sessionContext.LocalSEID, sessionContext.RemoteSEID)
+	response, err := p.requestSessionDeletion(associationContext, upf, smContext, sessionContext.LocalSEID, sessionContext.RemoteSEID)
 	if err != nil {
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseFailed, Err: err}
 		return

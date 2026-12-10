@@ -406,6 +406,7 @@ func (p *Processor) deliverChargingTarget(
 	if err != nil {
 		return err
 	}
+	request.IEs = append(request.IEs, p.sessionGenerationIEs(sm)...)
 	requestCtx, cancel := context.WithCancel(association)
 	stop := context.AfterFunc(ctx, cancel)
 	defer func() { stop(); cancel() }()
