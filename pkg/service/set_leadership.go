@@ -35,7 +35,7 @@ func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
 		return nil, fmt.Errorf("configure in-cluster SMF Set Lease: %w", err)
 	}
 	timers := pfcp.SetLeaseTimers()
-	config.Timeout = timers.RetryPeriod
+	config.Timeout = leaseRequestTimeout(timers)
 	client, err := coordination.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("create SMF Set Lease client: %w", err)
@@ -53,6 +53,18 @@ func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
 		Client:     client,
 		LockConfig: resourcelock.ResourceLockConfig{Identity: pod + "/" + uuid.NewString()},
 	}}, nil
+}
+
+// leaseRequestTimeout bounds one Lease API request. It was RetryPeriod (500 ms
+// with the 5s/3s/500ms timers), which is shorter than the API server and etcd
+// latency spikes seen on a busy host, so renewals timed out and the SMF
+// fenced itself with a healthy API server. Half of RenewDeadline still leaves
+// room for a second attempt and stays strictly below RenewDeadline, so the
+// self-fencing instant (the end of the renew deadline without a successful
+// renewal) does not move; only a request that is merely slow is no longer
+// counted as failed. Validation guarantees RenewDeadline > 1.2*RetryPeriod.
+func leaseRequestTimeout(timers factory.ActiveSetTimers) time.Duration {
+	return timers.RenewDeadline / 2
 }
 
 func activeSetLeaseName(setID string) string {

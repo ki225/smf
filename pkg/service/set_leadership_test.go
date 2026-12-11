@@ -150,3 +150,16 @@ func newLeaseTestServer(t *testing.T) *httptest.Server {
 	t.Cleanup(api.Close)
 	return api
 }
+
+func TestLeaseRequestTimeoutIsHalfRenewDeadline(t *testing.T) {
+	for _, timers := range []factory.ActiveSetTimers{
+		{LeaseDuration: 5 * time.Second, RenewDeadline: 3 * time.Second, RetryPeriod: 500 * time.Millisecond},
+		{LeaseDuration: 2 * time.Second, RenewDeadline: 1500 * time.Millisecond, RetryPeriod: 300 * time.Millisecond},
+		{LeaseDuration: 15 * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second},
+	} {
+		got := leaseRequestTimeout(timers)
+		require.Equal(t, timers.RenewDeadline/2, got)
+		require.Less(t, got, timers.RenewDeadline, "a request must not outlive the renew deadline")
+		require.Greater(t, got, timers.RetryPeriod, "a request may take longer than one retry period")
+	}
+}
