@@ -330,3 +330,74 @@ func TestEagerTakeoverConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestN4VIPAgentConfigValidation(t *testing.T) {
+	setup := func(p *factory.PFCP) {
+		p.AssociationMode, p.SMFSetID, p.ActiveSetLease = "sset", "smf.set.example.org", true
+		p.SharedN4VIPInterface, p.ListenAddr, p.ExternalAddr = "n4", "10.0.0.32", "10.0.0.32"
+		p.TakeoverEnterpriseID = 32473
+		p.N4VIPAgent = &factory.N4VIPAgent{Socket: "/run/smf-ha/agent.sock"}
+	}
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*factory.PFCP)
+		wantValid bool
+	}{
+		{name: "valid", wantValid: true},
+		{name: "needs the UPF to enforce the generation", mutate: func(p *factory.PFCP) { p.TakeoverEnterpriseID = 0 }},
+		{name: "needs a shared VIP", mutate: func(p *factory.PFCP) { p.SharedN4VIPInterface = "" }},
+		{name: "needs an absolute socket", mutate: func(p *factory.PFCP) { p.N4VIPAgent.Socket = "agent.sock" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := validConfigWithNupfEeApiRoot("UPF", "")
+			pfcp := config.Configuration.PFCP
+			setup(pfcp)
+			if tc.mutate != nil {
+				tc.mutate(pfcp)
+			}
+			valid, err := config.Validate()
+			if !tc.wantValid {
+				require.Error(t, err)
+				require.False(t, valid)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, valid)
+		})
+	}
+}
+
+func TestActiveSetEndpointSliceConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		slice     *factory.ActiveSetEndpointSlice
+		lease     bool
+		wantValid bool
+		wantName  string
+	}{
+		{name: "default name", slice: &factory.ActiveSetEndpointSlice{Service: "smf-sbi"}, lease: true,
+			wantValid: true, wantName: "smf-sbi-active"},
+		{name: "explicit name", slice: &factory.ActiveSetEndpointSlice{Service: "smf-sbi", Name: "smf-active"},
+			lease: true, wantValid: true, wantName: "smf-active"},
+		{name: "needs the Lease", slice: &factory.ActiveSetEndpointSlice{Service: "smf-sbi"}},
+		{name: "needs a service", slice: &factory.ActiveSetEndpointSlice{}, lease: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := validConfigWithNupfEeApiRoot("UPF", "")
+			pfcp := config.Configuration.PFCP
+			if tc.lease {
+				pfcp.AssociationMode, pfcp.SMFSetID, pfcp.ActiveSetLease = "sset", "smf.set.example.org", true
+			}
+			pfcp.ActiveSetEndpointSlice = tc.slice
+			valid, err := config.Validate()
+			if !tc.wantValid {
+				require.Error(t, err)
+				require.False(t, valid)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, valid)
+			require.Equal(t, tc.wantName, tc.slice.SliceName())
+		})
+	}
+}

@@ -51,6 +51,8 @@ type SmfApp struct {
 	pfcpTerminate       func()
 	closeSMContextStore func() error
 	setLease            *activeSetLease
+	n4Agent             *n4VIPAgent
+	endpointSlice       *activeEndpointSlice
 }
 
 func GetApp() SmfAppInterface {
@@ -135,6 +137,10 @@ func NewApp(
 		smf.setLease, err = newActiveSetLease(pfcp)
 		if err == nil && len(smf.smfCtx.UserPlaneInformation.UPFs) == 0 {
 			err = fmt.Errorf("pfcp.activeSetLease requires a configured UPF")
+		}
+		if err == nil && pfcp.ActiveSetEndpointSlice != nil {
+			namespace, _ := smf.setLease.leaseMeta()
+			smf.endpointSlice, err = newActiveEndpointSlice(namespace, pfcp.ActiveSetEndpointSlice)
 		}
 		if err != nil {
 			smf.cancel()
@@ -240,18 +246,31 @@ func (a *SmfApp) Start() {
 		}()
 	}
 	if a.setLease != nil {
+		if agent := a.cfg.Configuration.PFCP.N4VIPAgent; agent != nil {
+			if !a.connectN4VIPAgent(agent.Socket) {
+				return
+			}
+			defer func() { _ = a.n4Agent.close() }()
+		}
 		if err := a.setLease.run(a.ctx, func(leaderCtx context.Context) {
 			stop := context.AfterFunc(leaderCtx, a.cancel)
 			defer stop()
 			pfcp := a.cfg.Configuration.PFCP
 			if pfcp.SharedN4VIPInterface != "" {
+				if a.n4Agent != nil && !a.assignN4VIP() {
+					return
+				}
 				if !waitForN4VIP(a.ctx, pfcp.SharedN4VIPInterface, pfcp.ListenAddr) {
 					return
 				}
 				go a.monitorN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr)
-				// The HA controller assigns the shared N4 VIP only after it has
-				// confirmed that the previous holder stopped or was fenced. That is
-				// the proof needed to stop waiting for the previous owner heartbeat.
+				// Previous owners may be superseded once the previous active can
+				// no longer change the sessions. With the external controller,
+				// the proof is that it assigns the VIP only after confirming that
+				// the previous holder stopped or was fenced. With the pod-local
+				// agent, the proof is the UPF: configuration requires
+				// takeoverEnterpriseId, so the UPF rejects session writes that
+				// carry an older ownership generation.
 				// Without a shared VIP, takeover keeps waiting for heartbeat expiry.
 				if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
 					logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
@@ -305,6 +324,11 @@ func (a *SmfApp) startActive() {
 		a.cancel()
 		a.WaitRoutineStopped()
 		return
+	}
+
+	if a.endpointSlice != nil {
+		a.wg.Add(1)
+		go func() { defer a.wg.Done(); a.endpointSlice.publish(a.ctx, a.SMFSetReady) }()
 	}
 
 	if a.cfg.AreMetricsEnabled() && a.metricsServer != nil {

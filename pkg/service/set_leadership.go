@@ -21,9 +21,13 @@ import (
 )
 
 type activeSetLease struct {
-	resourcelock.Interface
-	timers     factory.ActiveSetTimers
-	validUntil atomic.Pointer[time.Time]
+	*resourcelock.LeaseLock
+	watchClient coordination.LeaseInterface
+	timers      factory.ActiveSetTimers
+	validUntil  atomic.Pointer[time.Time]
+	// onTerm, if set before run, receives the end of every Lease term, and the
+	// zero time when leadership ends.
+	onTerm func(time.Time)
 }
 
 func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
@@ -32,7 +36,11 @@ func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
 		return nil, fmt.Errorf("configure in-cluster SMF Set Lease: %w", err)
 	}
 	timers := pfcp.SetLeaseTimers()
-	config.Timeout = timers.RetryPeriod
+	watchClient, err := coordination.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("create SMF Set watch client: %w", err)
+	}
+	config.Timeout = leaseRequestTimeout(timers)
 	client, err := coordination.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("create SMF Set Lease client: %w", err)
@@ -45,11 +53,24 @@ func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
 	if err != nil {
 		return nil, fmt.Errorf("identify SMF Set participant: %w", err)
 	}
-	return &activeSetLease{timers: timers, Interface: &resourcelock.LeaseLock{
-		LeaseMeta:  metav1.ObjectMeta{Namespace: strings.TrimSpace(string(namespace)), Name: activeSetLeaseName(pfcp.SMFSetID)},
+	ns := strings.TrimSpace(string(namespace))
+	return &activeSetLease{timers: timers, watchClient: watchClient.Leases(ns), LeaseLock: &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Namespace: ns, Name: activeSetLeaseName(pfcp.SMFSetID)},
 		Client:     client,
 		LockConfig: resourcelock.ResourceLockConfig{Identity: pod + "/" + uuid.NewString()},
 	}}, nil
+}
+
+// leaseRequestTimeout bounds one Lease API request. It was RetryPeriod (500 ms
+// with the 5s/3s/500ms timers), which is shorter than the API server and etcd
+// latency spikes seen on a busy host, so renewals timed out and the SMF
+// fenced itself with a healthy API server. Half of RenewDeadline still leaves
+// room for a second attempt and stays strictly below RenewDeadline, so the
+// self-fencing instant (the end of the renew deadline without a successful
+// renewal) does not move; only a request that is merely slow is no longer
+// counted as failed. Validation guarantees RenewDeadline > 1.2*RetryPeriod.
+func leaseRequestTimeout(timers factory.ActiveSetTimers) time.Duration {
+	return timers.RenewDeadline / 2
 }
 
 func activeSetLeaseName(setID string) string {
@@ -59,7 +80,7 @@ func activeSetLeaseName(setID string) string {
 
 func (l *activeSetLease) Create(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
 	started := time.Now()
-	err := l.Interface.Create(ctx, record)
+	err := l.LeaseLock.Create(ctx, record)
 	if err == nil {
 		l.recordRenewal(started)
 	}
@@ -68,7 +89,7 @@ func (l *activeSetLease) Create(ctx context.Context, record resourcelock.LeaderE
 
 func (l *activeSetLease) Update(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
 	started := time.Now()
-	err := l.Interface.Update(ctx, record)
+	err := l.LeaseLock.Update(ctx, record)
 	if err == nil {
 		l.recordRenewal(started)
 	}
@@ -80,6 +101,19 @@ func (l *activeSetLease) recordRenewal(started time.Time) {
 	// even if this process resumes from a pause before the election loop runs.
 	until := started.Add(l.timers.RenewDeadline)
 	l.validUntil.Store(&until)
+	if l.onTerm != nil {
+		l.onTerm(until)
+	}
+}
+
+// identity returns this participant's Lease holder identity.
+func (l *activeSetLease) identity() string {
+	return l.Identity()
+}
+
+// leaseMeta returns the Lease namespace and name.
+func (l *activeSetLease) leaseMeta() (string, string) {
+	return l.LeaseMeta.Namespace, l.LeaseMeta.Name
 }
 
 func (l *activeSetLease) run(ctx context.Context, runActive func(context.Context)) error {
@@ -91,11 +125,19 @@ func (l *activeSetLease) run(ctx context.Context, runActive func(context.Context
 		Lock: l, LeaseDuration: l.timers.LeaseDuration, RenewDeadline: l.timers.RenewDeadline, RetryPeriod: l.timers.RetryPeriod,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(ctx context.Context) { acquired <- ctx },
-			OnStoppedLeading: func() { l.validUntil.Store(nil) },
+			OnStoppedLeading: func() {
+				l.validUntil.Store(nil)
+				if l.onTerm != nil {
+					l.onTerm(time.Time{})
+				}
+			},
 		},
 	})
 	if err != nil {
 		return err
+	}
+	if !l.acquireCandidate(electionCtx) {
+		return nil
 	}
 	go func() {
 		defer close(done)
