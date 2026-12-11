@@ -21,9 +21,10 @@ import (
 )
 
 type activeSetLease struct {
-	resourcelock.Interface
-	timers     factory.ActiveSetTimers
-	validUntil atomic.Pointer[time.Time]
+	*resourcelock.LeaseLock
+	watchClient coordination.LeaseInterface
+	timers      factory.ActiveSetTimers
+	validUntil  atomic.Pointer[time.Time]
 	// onTerm, if set before run, receives the end of every Lease term, and the
 	// zero time when leadership ends.
 	onTerm func(time.Time)
@@ -35,6 +36,10 @@ func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
 		return nil, fmt.Errorf("configure in-cluster SMF Set Lease: %w", err)
 	}
 	timers := pfcp.SetLeaseTimers()
+	watchClient, err := coordination.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("create SMF Set watch client: %w", err)
+	}
 	config.Timeout = leaseRequestTimeout(timers)
 	client, err := coordination.NewForConfig(config)
 	if err != nil {
@@ -48,8 +53,9 @@ func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
 	if err != nil {
 		return nil, fmt.Errorf("identify SMF Set participant: %w", err)
 	}
-	return &activeSetLease{timers: timers, Interface: &resourcelock.LeaseLock{
-		LeaseMeta:  metav1.ObjectMeta{Namespace: strings.TrimSpace(string(namespace)), Name: activeSetLeaseName(pfcp.SMFSetID)},
+	ns := strings.TrimSpace(string(namespace))
+	return &activeSetLease{timers: timers, watchClient: watchClient.Leases(ns), LeaseLock: &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Namespace: ns, Name: activeSetLeaseName(pfcp.SMFSetID)},
 		Client:     client,
 		LockConfig: resourcelock.ResourceLockConfig{Identity: pod + "/" + uuid.NewString()},
 	}}, nil
@@ -74,7 +80,7 @@ func activeSetLeaseName(setID string) string {
 
 func (l *activeSetLease) Create(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
 	started := time.Now()
-	err := l.Interface.Create(ctx, record)
+	err := l.LeaseLock.Create(ctx, record)
 	if err == nil {
 		l.recordRenewal(started)
 	}
@@ -83,7 +89,7 @@ func (l *activeSetLease) Create(ctx context.Context, record resourcelock.LeaderE
 
 func (l *activeSetLease) Update(ctx context.Context, record resourcelock.LeaderElectionRecord) error {
 	started := time.Now()
-	err := l.Interface.Update(ctx, record)
+	err := l.LeaseLock.Update(ctx, record)
 	if err == nil {
 		l.recordRenewal(started)
 	}
@@ -107,10 +113,7 @@ func (l *activeSetLease) identity() string {
 
 // leaseMeta returns the Lease namespace and name.
 func (l *activeSetLease) leaseMeta() (string, string) {
-	if lock, ok := l.Interface.(*resourcelock.LeaseLock); ok {
-		return lock.LeaseMeta.Namespace, lock.LeaseMeta.Name
-	}
-	return "", ""
+	return l.LeaseMeta.Namespace, l.LeaseMeta.Name
 }
 
 func (l *activeSetLease) run(ctx context.Context, runActive func(context.Context)) error {
@@ -132,6 +135,9 @@ func (l *activeSetLease) run(ctx context.Context, runActive func(context.Context
 	})
 	if err != nil {
 		return err
+	}
+	if !l.acquireCandidate(electionCtx) {
+		return nil
 	}
 	go func() {
 		defer close(done)

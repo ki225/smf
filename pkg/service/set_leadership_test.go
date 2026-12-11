@@ -14,10 +14,79 @@ import (
 	"github.com/stretchr/testify/require"
 	coordapi "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 	coordination "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 )
+
+type leaseWatchStub struct {
+	coordination.LeaseInterface
+	started chan metav1.ListOptions
+	stream  *watch.RaceFreeFakeWatcher
+}
+
+func (s *leaseWatchStub) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	select {
+	case s.started <- opts:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.stream, nil
+}
+
+func TestLeaseReleaseWakesStandbyAndRequiresCurrentRecord(t *testing.T) {
+	server := newLeaseTestServer(t)
+	client, err := coordination.NewForConfig(&rest.Config{
+		Host: server.URL, ContentConfig: rest.ContentConfig{ContentType: "application/json", AcceptContentTypes: "application/json"},
+	})
+	require.NoError(t, err)
+	const name = "smf-test"
+	api := client.Leases("default")
+	holder := "old"
+	duration := int32(30)
+	old, err := api.Create(t.Context(), &coordapi.Lease{ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: coordapi.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	stub := &leaseWatchStub{started: make(chan metav1.ListOptions, 1), stream: watch.NewRaceFreeFake()}
+	l := &activeSetLease{LeaseLock: &resourcelock.LeaseLock{Client: client,
+		LeaseMeta: metav1.ObjectMeta{Namespace: "default", Name: name}, LockConfig: resourcelock.ResourceLockConfig{Identity: "new"}},
+		watchClient: stub, timers: factory.ActiveSetTimers{LeaseDuration: 30 * time.Second, RenewDeadline: 15 * time.Second, RetryPeriod: 8 * time.Second}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	active := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- l.run(ctx, func(ctx context.Context) { close(active); <-ctx.Done() }) }()
+	select {
+	case opts := <-stub.started:
+		require.Equal(t, "metadata.name="+name, opts.FieldSelector)
+		require.Equal(t, old.ResourceVersion, opts.ResourceVersion)
+	case <-time.After(3 * time.Second):
+		t.Fatal("standby did not open watch")
+	}
+	free := old.DeepCopy()
+	free.Spec.HolderIdentity = nil
+	stub.stream.Modify(free)
+	select {
+	case <-active:
+		t.Fatal("a stale release notification promoted the standby")
+	case <-time.After(100 * time.Millisecond):
+	}
+	free, err = api.Update(ctx, free, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	stub.stream.Modify(free)
+	select {
+	case <-active:
+	case <-time.After(3 * time.Second):
+		t.Fatal("standby waited for the eight-second polling interval")
+	}
+	current, err := api.Get(ctx, name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "new", *current.Spec.HolderIdentity)
+	require.EqualValues(t, 1, *current.Spec.LeaseTransitions)
+	cancel()
+	require.NoError(t, <-done)
+}
 
 func TestSetLeadershipChangesHandsWithoutConcurrentActivePods(t *testing.T) {
 	api := newLeaseTestServer(t)
@@ -36,7 +105,7 @@ func TestSetLeadershipChangesHandsWithoutConcurrentActivePods(t *testing.T) {
 	participants := make(map[string]*SmfApp)
 	start := func(pod string) {
 		podCtx, stop := context.WithCancel(ctx)
-		lease := &activeSetLease{timers: timers, Interface: &resourcelock.LeaseLock{
+		lease := &activeSetLease{timers: timers, watchClient: client.Leases("free5gc"), LeaseLock: &resourcelock.LeaseLock{
 			LeaseMeta: metav1.ObjectMeta{Namespace: "free5gc", Name: activeSetLeaseName(setID)},
 			Client:    client, LockConfig: resourcelock.ResourceLockConfig{Identity: pod},
 		}}
