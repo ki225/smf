@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -419,6 +420,12 @@ type PFCP struct {
 	EagerTakeover *EagerTakeover `yaml:"eagerTakeover,omitempty" valid:"-"`
 	// SharedN4VIPInterface is the interface where the VIP owner installs ListenAddr.
 	SharedN4VIPInterface string `yaml:"sharedN4VIPInterface,omitempty"`
+	// N4VIPAgent lets the active member install the shared N4 VIP through a
+	// pod-local agent instead of waiting for an external controller.
+	N4VIPAgent *N4VIPAgent `yaml:"n4VIPAgent,omitempty" valid:"-"`
+	// ActiveSetEndpointSlice makes the active member publish itself as the sole
+	// endpoint of a selectorless SBI Service.
+	ActiveSetEndpointSlice *ActiveSetEndpointSlice `yaml:"activeSetEndpointSlice,omitempty" valid:"-"`
 	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
 	TakeoverEnterpriseID          uint16 `yaml:"takeoverEnterpriseId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
@@ -440,6 +447,27 @@ type EagerTakeover struct {
 	Enabled bool `yaml:"enabled"`
 	// Concurrency bounds simultaneous takeovers; zero selects the default.
 	Concurrency int `yaml:"concurrency,omitempty"`
+}
+
+// N4VIPAgent configures the pod-local agent that owns the shared N4 VIP.
+type N4VIPAgent struct {
+	// Socket is the agent's Unix socket in a volume shared by both containers.
+	Socket string `yaml:"socket"`
+}
+
+// ActiveSetEndpointSlice names the selectorless SBI Service and the
+// EndpointSlice the active member writes. Name defaults to "<service>-active".
+type ActiveSetEndpointSlice struct {
+	Service string `yaml:"service"`
+	Name    string `yaml:"name,omitempty"`
+}
+
+// SliceName returns the EndpointSlice name.
+func (e *ActiveSetEndpointSlice) SliceName() string {
+	if e.Name != "" {
+		return e.Name
+	}
+	return e.Service + "-active"
 }
 
 const (
@@ -546,6 +574,23 @@ func (p *PFCP) validate() (bool, error) {
 		if ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
 			!ip.Equal(net.ParseIP(p.ExternalAddr)) {
 			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires the same IPv4 VIP in listenAddr and externalAddr")
+		}
+	}
+	if a := p.N4VIPAgent; a != nil {
+		// Without the external controller, nothing proves that the previous
+		// active stopped before this member installs the VIP. The UPF must
+		// therefore enforce the ownership generation on every session write.
+		if p.SharedN4VIPInterface == "" || p.TakeoverEnterpriseID == 0 {
+			return false, fmt.Errorf("pfcp.n4VIPAgent requires sharedN4VIPInterface and takeoverEnterpriseId")
+		}
+		if !filepath.IsAbs(a.Socket) {
+			return false, fmt.Errorf("pfcp.n4VIPAgent.socket must be an absolute path")
+		}
+	}
+	if e := p.ActiveSetEndpointSlice; e != nil {
+		if !p.ActiveSetLease || !govalidator.IsDNSName(e.Service) || !govalidator.IsDNSName(e.SliceName()) ||
+			len(e.SliceName()) > 253 {
+			return false, fmt.Errorf("pfcp.activeSetEndpointSlice requires activeSetLease and DNS names for service and name")
 		}
 	}
 	if p.ActiveSetLease && (!p.UsesSSET() || p.SSETStandby) {

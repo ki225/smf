@@ -24,6 +24,9 @@ type activeSetLease struct {
 	resourcelock.Interface
 	timers     factory.ActiveSetTimers
 	validUntil atomic.Pointer[time.Time]
+	// onTerm, if set before run, receives the end of every Lease term, and the
+	// zero time when leadership ends.
+	onTerm func(time.Time)
 }
 
 func newActiveSetLease(pfcp *factory.PFCP) (*activeSetLease, error) {
@@ -80,6 +83,22 @@ func (l *activeSetLease) recordRenewal(started time.Time) {
 	// even if this process resumes from a pause before the election loop runs.
 	until := started.Add(l.timers.RenewDeadline)
 	l.validUntil.Store(&until)
+	if l.onTerm != nil {
+		l.onTerm(until)
+	}
+}
+
+// identity returns this participant's Lease holder identity.
+func (l *activeSetLease) identity() string {
+	return l.Identity()
+}
+
+// leaseMeta returns the Lease namespace and name.
+func (l *activeSetLease) leaseMeta() (string, string) {
+	if lock, ok := l.Interface.(*resourcelock.LeaseLock); ok {
+		return lock.LeaseMeta.Namespace, lock.LeaseMeta.Name
+	}
+	return "", ""
 }
 
 func (l *activeSetLease) run(ctx context.Context, runActive func(context.Context)) error {
@@ -91,7 +110,12 @@ func (l *activeSetLease) run(ctx context.Context, runActive func(context.Context
 		Lock: l, LeaseDuration: l.timers.LeaseDuration, RenewDeadline: l.timers.RenewDeadline, RetryPeriod: l.timers.RetryPeriod,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(ctx context.Context) { acquired <- ctx },
-			OnStoppedLeading: func() { l.validUntil.Store(nil) },
+			OnStoppedLeading: func() {
+				l.validUntil.Store(nil)
+				if l.onTerm != nil {
+					l.onTerm(time.Time{})
+				}
+			},
 		},
 	})
 	if err != nil {
